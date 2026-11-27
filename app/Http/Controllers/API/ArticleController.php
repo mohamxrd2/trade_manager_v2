@@ -492,40 +492,6 @@ class ArticleController extends Controller
     }
 
     /**
-     * Delete all articles for the authenticated user
-     */
-    public function deleteAll(): JsonResponse
-    {
-        if (Auth::user()->cannot(Permissions::STOCK_EDIT)) {
-            return response()->json(['success' => false, 'message' => 'Non autorisé'], 403);
-        }
-
-        try {
-            $userId = CurrentAccount::id();
-
-            // Compter les articles avant suppression
-            $count = Article::where('user_id', $userId)->count();
-
-            // Supprimer tous les articles de l'utilisateur
-            // Les variations et transactions liées seront gérées par les contraintes de clé étrangère
-            Article::where('user_id', $userId)->delete();
-
-            return response()->json([
-                'success' => true,
-                'message' => "{$count} produit(s) supprimé(s) avec succès",
-                'count' => $count
-            ], 200);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Erreur lors de la suppression des produits',
-                'error' => $e->getMessage()
-            ], 500);
-        }
-    }
-
-    /**
      * Add stock to an article (replenishment).
      * 
      * POST /api/articles/{id}/add-stock
