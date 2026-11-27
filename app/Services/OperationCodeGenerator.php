@@ -58,38 +58,32 @@ class OperationCodeGenerator
         $dateCode = $reference->format('ymd');
 
         $sequence = self::withTransactionIfNeeded(function () use ($userId, $prefix, $day) {
+            // 1. Créer la ligne du jour si elle n'existe pas — sans JAMAIS
+            //    lever d'erreur si une autre requête l'a créée au même moment :
+            //    INSERT … ON CONFLICT DO NOTHING (PostgreSQL) / INSERT OR
+            //    IGNORE (SQLite). Avant, l'INSERT perdant levait une violation
+            //    d'unicité qui, sur PostgreSQL, annule toute la transaction en
+            //    cours (SQLSTATE 25P02) : la relecture qui suivait échouait et
+            //    la vente partait en 500. Si l'autre transaction n'a pas encore
+            //    validé, cet INSERT attend sa fin puis ne fait rien.
+            $now = now();
+            DB::table('operation_counters')->insertOrIgnore([
+                'user_id' => $userId,
+                'prefix' => $prefix,
+                'day' => $day,
+                'last_value' => 0,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ]);
+
+            // 2. La ligne existe forcément : la verrouiller (les requêtes
+            //    concurrentes du même compte/préfixe/jour attendent ici), puis
+            //    incrémenter.
             $counter = OperationCounter::where('user_id', $userId)
                 ->where('prefix', $prefix)
                 ->where('day', $day)
                 ->lockForUpdate()
-                ->first();
-
-            if (!$counter) {
-                try {
-                    $counter = OperationCounter::create([
-                        'user_id' => $userId,
-                        'prefix' => $prefix,
-                        'day' => $day,
-                        'last_value' => 0,
-                    ]);
-                } catch (\Illuminate\Database\QueryException $e) {
-                    // Course entre deux générations simultanées pour le même
-                    // compte/préfixe/jour : la contrainte unique
-                    // (user_id, prefix, day) vient de refuser notre INSERT
-                    // parce qu'une autre requête a créé la ligne entre notre
-                    // SELECT ci-dessus et notre tentative de création. On la
-                    // relit avec verrou — elle existe forcément maintenant.
-                    $counter = OperationCounter::where('user_id', $userId)
-                        ->where('prefix', $prefix)
-                        ->where('day', $day)
-                        ->lockForUpdate()
-                        ->first();
-
-                    if (!$counter) {
-                        throw $e;
-                    }
-                }
-            }
+                ->firstOrFail();
 
             $counter->increment('last_value');
 
