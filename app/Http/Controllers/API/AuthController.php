@@ -11,6 +11,7 @@ use App\Models\UserSetting;
 use App\Support\ActivityLogger;
 use App\Support\CurrentAccount;
 use App\Support\Permissions;
+use App\Support\SessionRevoker;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -384,12 +385,20 @@ class AuthController extends Controller
      */
     public function logout(Request $request): JsonResponse
     {
-        // Déconnexion avec le guard 'web'
-        Auth::guard('web')->logout();
+        // App mobile (Authorization: Bearer) : pas de session — on supprime
+        // le jeton de cet appareil uniquement, les autres restent connectés.
+        $token = SessionRevoker::currentTokenOf($request->user());
+        if ($token) {
+            $token->delete();
+        }
 
-        // Invalidation de la session
-        $request->session()->invalidate();
-        $request->session()->regenerateToken();
+        // Web (cookies) : comportement inchangé — déconnexion du guard 'web'
+        // puis invalidation de la session.
+        if ($request->hasSession()) {
+            Auth::guard('web')->logout();
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+        }
 
         return response()->json(['message' => 'Déconnexion réussie']);
     }
@@ -399,7 +408,10 @@ class AuthController extends Controller
      */
     public function user(Request $request): JsonResponse
     {
-        $user = Auth::guard('web')->user();
+        // $request->user() et non Auth::guard('web') : la route est derrière
+        // auth:sanctum, qui accepte la session web (cookies) ET un jeton
+        // Bearer (app mobile). Pour le web, c'est le même utilisateur.
+        $user = $request->user();
 
         if (!$user) {
             return response()->json(['message' => 'Non authentifié'], 401);
