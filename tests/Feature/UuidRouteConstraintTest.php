@@ -97,6 +97,12 @@ test('les routes sans UUID ne sont pas touchées (me, code-barres, fournisseur, 
     ['DELETE', '/api/media/avatar/me', 'MediaController@destroy'],
     ['GET', '/api/barcodes/005264', 'BarcodeController@show'],
     ['GET', '/api/barcodes/3017620422003', 'BarcodeController@show'],
+    ['GET', '/api/barcodes/ABC-123', 'BarcodeController@show'],
+    ['GET', '/api/barcodes/LOT 42-b', 'BarcodeController@show'],
+    ['GET', '/api/barcodes/REF/2026/007', 'BarcodeController@show'],
+    ['GET', '/api/barcodes/9f2c4e1a-6b3d-4c8e-a1f0-2d7b9e5c3a10', 'BarcodeController@show'],
+    ['POST', '/api/auth/facebook/exchange', 'SocialAuthController@exchangeCode'],
+    ['DELETE', '/api/media/logo/me', 'MediaController@destroy'],
     ['GET', '/api/auth/google/redirect', 'SocialAuthController@redirectToProvider'],
     ['PUT', '/api/notifications/read-all', 'NotificationController@markAllAsRead'],
     ['GET', '/api/notifications/unread-count', 'NotificationController@unreadCount'],
@@ -106,3 +112,29 @@ test('les routes sans UUID ne sont pas touchées (me, code-barres, fournisseur, 
     ['GET', '/api/team/roles', 'TeamController@roles'],
     ['GET', '/api/team/activity', 'TeamController@activity'],
 ]);
+
+test('aucun autre paramètre de route n’est soumis au format UUID (codes, fournisseur, type, « me », fichiers)', function () {
+    $uuidPattern = '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}';
+    $others = [];
+
+    /** @var RoutingRoute $route */
+    foreach (app('router')->getRoutes() as $route) {
+        foreach ($route->parameterNames() as $parameter) {
+            if (in_array($parameter, UUID_ROUTE_PARAMETERS, true)) {
+                expect($route->wheres[$parameter] ?? null)->toBe($uuidPattern, "{$route->uri()} {{$parameter}}");
+
+                continue;
+            }
+
+            $others[] = "{$route->uri()} {{$parameter}}";
+            expect($route->wheres[$parameter] ?? null)->not->toBe($uuidPattern, "{$route->uri()} {{$parameter}}");
+        }
+    }
+
+    // Les paramètres non-UUID connus sont bien là (la liste ne s'est pas vidée).
+    expect($others)->toContain('api/barcodes/{code} {code}', 'api/media/{kind}/{ownerId} {ownerId}', 'api/auth/{provider}/redirect {provider}');
+
+    // Code-barres : accepte tout (y compris « / »), jamais restreint aux UUID.
+    $barcode = collect(app('router')->getRoutes()->getRoutes())->first(fn ($r) => $r->uri() === 'api/barcodes/{code}');
+    expect($barcode->wheres['code'])->toBe('.+');
+});
