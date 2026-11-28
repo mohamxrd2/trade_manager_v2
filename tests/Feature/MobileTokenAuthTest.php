@@ -833,3 +833,16 @@ test('purge planifiée : chaque nuit, tokens:prune-revoked supprime les révocat
     $left = DB::table('revoked_access_tokens')->pluck('revoked_at')->map(fn ($d) => (int) round(now()->diffInDays($d, true)))->sort()->values()->all();
     expect($left)->toBe([0, 89]);
 });
+
+test('langue par défaut : français sans Accept-Language, anglais si demandé, français sinon', function (?string $acceptLanguage, string $expected) {
+    // Le client de test Symfony envoie « en-us,en;q=0.5 » par défaut : un en-tête
+    // vide simule son absence (traitée pareil par SetRequestLocale).
+    $request = $this->withHeader('Accept-Language', $acceptLanguage ?? '');
+    $message = $request->withToken('faux')->getJson('/api/user')->assertStatus(401)->assertJson(['code' => 'TOKEN_EXPIRED'])->json('message');
+    expect($message)->toBe($expected);
+})->with([
+    'sans en-tête' => [null, 'Votre session a expiré. Reconnectez-vous.'],
+    'fr' => ['fr-FR,fr;q=0.9', 'Votre session a expiré. Reconnectez-vous.'],
+    'en' => ['en-US,en;q=0.9', 'Your session has expired. Please sign in again.'],
+    'langue non prise en charge' => ['de-DE', 'Votre session a expiré. Reconnectez-vous.'],
+]);

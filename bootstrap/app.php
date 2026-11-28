@@ -21,6 +21,8 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withMiddleware(function (Middleware $middleware): void {
         // Identifiant de requête sur toute réponse, erreurs comprises (voir AssignRequestId).
         $middleware->prepend(\App\Http\Middleware\AssignRequestId::class);
+        // Langue de la réponse : Accept-Language (fr, en), sinon français.
+        $middleware->prepend(\App\Http\Middleware\SetRequestLocale::class);
 
         // Middleware pour les routes API
         $middleware->api(prepend: [
