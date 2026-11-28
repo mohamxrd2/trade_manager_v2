@@ -238,6 +238,15 @@ function createDeadRoutesTestSchema(): void
         $table->string('app_version', 32)->nullable();
         $table->string('last_ip', 45)->nullable();
     });
+
+    // Migration 2026_11_29_090000 (jetons révoqués → 401 TOKEN_REVOKED).
+    Schema::dropIfExists('revoked_access_tokens');
+    Schema::create('revoked_access_tokens', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('tokenable_id')->index();
+        $table->string('reason', 40);
+        $table->timestamp('revoked_at')->index();
+    });
     foreach (['invoices', 'stock_replenishments'] as $table) {
         Schema::create($table, function (Blueprint $table) {
             $table->uuid('id')->primary();

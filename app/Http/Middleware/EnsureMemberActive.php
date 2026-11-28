@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Support\SessionRevoker;
+use App\Support\TokenRevocations;
 use Closure;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -30,6 +31,7 @@ class EnsureMemberActive
             $token = SessionRevoker::currentTokenOf($user);
 
             if ($token) {
+                TokenRevocations::record([$token], $user->id, TokenRevocations::MEMBER_SUSPENDED);
                 $token->delete();
             }
 

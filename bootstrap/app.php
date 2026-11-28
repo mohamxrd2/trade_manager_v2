@@ -1,5 +1,6 @@
 <?php
 
+use Illuminate\Auth\AuthenticationException;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
@@ -52,6 +53,23 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
     })
     ->withExceptions(function (Exceptions $exceptions): void {
+        // App mobile (jeton Bearer) : 401 avec un code distinct — TOKEN_REVOKED
+        // (appareil déconnecté : 6e appareil, « Mes appareils », sessions
+        // révoquées, membre suspendu) ou TOKEN_EXPIRED. Sans jeton Bearer (web en
+        // cookies), réponse Laravel inchangée.
+        $exceptions->render(function (AuthenticationException $e, Request $request) {
+            $code = \App\Support\TokenRevocations::codeFor($request);
+            if ($code === null || ! $request->expectsJson()) {
+                return null;
+            }
+
+            return response()->json([
+                'success' => false,
+                'code' => $code,
+                'message' => __($code === 'TOKEN_REVOKED' ? 'mobile_token.revoked' : 'mobile_token.expired'),
+            ], 401);
+        });
+
         // Gestion des erreurs de connexion PostgreSQL
         $exceptions->render(function (\PDOException $e, Request $request) {
             // Vérifier si c'est une erreur de connexion (timeout, serveur down, etc.)
