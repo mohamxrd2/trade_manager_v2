@@ -4,6 +4,7 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Support\SessionRevoker;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
@@ -136,6 +137,15 @@ class UserProfileController extends Controller
             $user->password = Hash::make($request->new_password);
             $user->must_change_password = false;
             $user->save();
+
+            // Jetons de l'app mobile : tous révoqués, sauf celui de l'appareil
+            // qui fait le changement (s'il passe par un jeton). Les sessions
+            // web ne sont volontairement PAS touchées (comportement du site
+            // inchangé).
+            SessionRevoker::revokeTokens(
+                $user->id,
+                SessionRevoker::currentTokenOf($user)?->id
+            );
 
             return response()->json([
                 'success' => true,

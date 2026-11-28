@@ -29,7 +29,7 @@ use Illuminate\Support\Str;
 function createTeamEquipeTestSchema(): void
 {
     foreach ([
-        'activity_logs', 'member_permissions', 'sessions', 'notifications', 'receipt_settings',
+        'activity_logs', 'member_permissions', 'sessions', 'personal_access_tokens', 'notifications', 'receipt_settings',
         'invoice_items', 'invoices', 'stock_replenishments', 'transactions',
         'operations', 'operation_counters', 'clients', 'collaborators',
         'variations', 'articles', 'user_settings', 'companies', 'users',
@@ -301,6 +301,19 @@ function createTeamEquipeTestSchema(): void
         $table->uuid('subject_id')->nullable();
         $table->json('details')->nullable();
         $table->timestamp('created_at')->useCurrent();
+    });
+
+    // Révocations (SessionRevoker) : sessions web ET jetons de l'app mobile.
+    Schema::create('personal_access_tokens', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->string('tokenable_type');
+        $table->uuid('tokenable_id');
+        $table->string('name');
+        $table->string('token', 64)->unique();
+        $table->text('abilities')->nullable();
+        $table->timestamp('last_used_at')->nullable();
+        $table->timestamp('expires_at')->nullable();
+        $table->timestamps();
     });
 }
 
