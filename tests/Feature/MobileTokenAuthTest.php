@@ -32,7 +32,7 @@ use Illuminate\Support\Str;
 function createMobileTokenTestSchema(): void
 {
     foreach ([
-        'activity_logs', 'member_permissions', 'sessions', 'notifications', 'transactions',
+        'revoked_access_tokens', 'activity_logs', 'member_permissions', 'sessions', 'notifications', 'transactions',
         'invoices', 'stock_replenishments', 'personal_access_tokens',
         'operations', 'operation_counters', 'collaborators', 'variations', 'articles',
         'user_settings', 'companies', 'users',
@@ -243,6 +243,13 @@ function createMobileTokenTestSchema(): void
         $table->string('platform', 20)->nullable();
         $table->string('app_version', 32)->nullable();
         $table->string('last_ip', 45)->nullable();
+    });
+    // Migration 2026_11_29_090000 (jetons révoqués → 401 TOKEN_REVOKED).
+    Schema::create('revoked_access_tokens', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('tokenable_id')->index();
+        $table->string('reason', 40);
+        $table->timestamp('revoked_at')->index();
     });
     foreach (['invoices', 'stock_replenishments'] as $table) {
         Schema::create($table, function (Blueprint $table) {
@@ -689,4 +696,119 @@ test('web : connexion, /user, déconnexion par cookies — aucun jeton créé, a
     expect(mtTokens($owner)->count())->toBe(1);
     expect((string) mtTokens($owner)->value('expires_at'))->toBe((string) $expiresBefore);
     expect(mtTokens($owner)->value('id'))->toBe($phone['device']['id']);
+});
+
+/*
+|--------------------------------------------------------------------------
+| E. 401 de l'app : appareil déconnecté (TOKEN_REVOKED) ≠ session expirée (TOKEN_EXPIRED)
+|--------------------------------------------------------------------------
+*/
+
+function mtExpect401(string $code): Closure
+{
+    return fn ($response) => $response->assertStatus(401)->assertJson(['success' => false, 'code' => $code]);
+}
+
+test('6e appareil : l’appareil déconnecté reçoit 401 TOKEN_REVOKED', function () {
+    $owner = mtOwner('RV1');
+    $tokens = [];
+    foreach (range(1, 5) as $n) {
+        $this->travelTo(now()->subDays(10 - $n));
+        $tokens[$n] = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data.token');
+        $this->travelBack();
+    }
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->assertCreated();
+
+    mtFresh();
+    mtExpect401('TOKEN_REVOKED')($this->withToken($tokens[1])->getJson('/api/user'));
+    expect(DB::table('revoked_access_tokens')->value('reason'))->toBe('device_limit');
+    // Les autres appareils fonctionnent toujours.
+    mtFresh();
+    $this->withToken($tokens[2])->getJson('/api/user')->assertOk();
+});
+
+test('« Mes appareils » (depuis l’app ou le web) : l’appareil retiré reçoit 401 TOKEN_REVOKED', function () {
+    $owner = mtOwner('RV2');
+    $phone = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+    $tablet = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+
+    $this->withToken($phone['token'])->deleteJson("/api/auth/devices/{$tablet['device']['id']}")->assertOk();
+    mtFresh();
+    mtExpect401('TOKEN_REVOKED')($this->withToken($tablet['token'])->getJson('/api/user'));
+    expect(DB::table('revoked_access_tokens')->where('id', $tablet['device']['id'])->value('reason'))->toBe('device_revoked');
+
+    // Depuis le web (session) : même code pour le téléphone retiré.
+    mtFresh();
+    $this->withHeader('Referer', 'http://localhost');
+    $this->postJson('/api/login', ['login' => $owner->email, 'password' => 'Password123!'])->assertOk();
+    $this->deleteJson("/api/auth/devices/{$phone['device']['id']}")->assertOk();
+    // Fin de la session web du test : seul le jeton du téléphone parle ensuite.
+    auth()->guard('web')->logout();
+    $this->flushSession();
+    $this->flushHeaders();
+    app('auth')->forgetGuards();
+    mtExpect401('TOKEN_REVOKED')($this->withToken($phone['token'])->getJson('/api/user'));
+});
+
+test('sessions révoquées par le responsable (code régénéré) et membre suspendu : 401 TOKEN_REVOKED', function () {
+    $owner = mtOwner('RV3');
+    $member = mtMember($owner);
+    $memberToken = $this->postJson('/api/auth/token', mtDevice($member->username, '123456'))->json('data.token');
+
+    App\Support\SessionRevoker::revoke($member->id);
+    mtFresh();
+    mtExpect401('TOKEN_REVOKED')($this->withToken($memberToken)->getJson('/api/user'));
+
+    $other = mtMember($owner);
+    $otherToken = $this->postJson('/api/auth/token', mtDevice($other->username, '123456'))->json('data.token');
+    $other->forceFill(['status' => 'suspended'])->save();
+    mtFresh();
+    $this->withToken($otherToken)->getJson('/api/user')->assertStatus(403);
+    mtFresh();
+    mtExpect401('TOKEN_REVOKED')($this->withToken($otherToken)->getJson('/api/user'));
+    expect(DB::table('revoked_access_tokens')->where('tokenable_id', $other->id)->value('reason'))->toBe('member_suspended');
+});
+
+test('jeton expiré, purgé ou inconnu : 401 TOKEN_EXPIRED', function () {
+    $owner = mtOwner('RV4');
+    $token = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data.token');
+
+    mtTokens($owner)->update(['expires_at' => now()->subMinute()]);
+    mtFresh();
+    mtExpect401('TOKEN_EXPIRED')($this->withToken($token)->getJson('/api/user'));
+
+    mtTokens($owner)->delete(); // purge sanctum:prune-expired
+    mtFresh();
+    mtExpect401('TOKEN_EXPIRED')($this->withToken($token)->getJson('/api/user'));
+
+    mtFresh();
+    mtExpect401('TOKEN_EXPIRED')($this->withToken('n-importe-quoi')->getJson('/api/user'));
+});
+
+test('déconnexion et renouvellement par l’appareil lui-même : pas une révocation', function () {
+    $owner = mtOwner('RV5');
+    $issued = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+    $refreshed = $this->withToken($issued['token'])->postJson('/api/auth/token/refresh')->assertOk()->json('data');
+    mtFresh();
+    $this->withToken($refreshed['token'])->postJson('/api/auth/token/logout')->assertOk();
+
+    expect(DB::table('revoked_access_tokens')->count())->toBe(0);
+    mtFresh();
+    mtExpect401('TOKEN_EXPIRED')($this->withToken($issued['token'])->getJson('/api/user'));
+});
+
+test('messages traduits (Accept-Language) ; le web en cookies garde son 401 habituel, sans code', function () {
+    $owner = mtOwner('RV6');
+    $phone = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+    $tablet = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+    $this->withToken($phone['token'])->deleteJson("/api/auth/devices/{$tablet['device']['id']}")->assertOk();
+
+    mtFresh();
+    $en = $this->withToken($tablet['token'])->withHeader('Accept-Language', 'en')->getJson('/api/user')->assertStatus(401);
+    expect($en->json('message'))->toBe('This device was signed out. Please sign in again.');
+
+    $this->flushHeaders();
+    app('auth')->forgetGuards();
+    $web = $this->getJson('/api/user')->assertStatus(401);
+    expect($web->json())->not->toHaveKey('code');
 });

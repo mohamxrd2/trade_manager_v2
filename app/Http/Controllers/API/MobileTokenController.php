@@ -10,6 +10,7 @@ use App\Models\User;
 use App\Services\AuthUserPayload;
 use App\Services\VerificationCodes;
 use App\Support\SessionRevoker;
+use App\Support\TokenRevocations;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
@@ -218,6 +219,10 @@ class MobileTokenController extends Controller
             return response()->json(['success' => false, 'message' => 'Appareil introuvable'], 404);
         }
 
+        // Sauf l'appareil courant (il se déconnecte lui-même) : « appareil déconnecté ».
+        if ($token->id !== SessionRevoker::currentTokenOf($request->user())?->id) {
+            TokenRevocations::record([$token], $request->user()->id, TokenRevocations::DEVICE_REVOKED);
+        }
         $token->delete();
 
         return response()->json(['success' => true, 'message' => 'Appareil déconnecté']);
@@ -243,7 +248,9 @@ class MobileTokenController extends Controller
             ->get();
 
         $revoked = [];
-        foreach ($tokens->slice(max($keep, 0)) as $token) {
+        $beyond = $tokens->slice(max($keep, 0));
+        TokenRevocations::record($beyond, $user->id, TokenRevocations::DEVICE_LIMIT);
+        foreach ($beyond as $token) {
             $revoked[] = $this->devicePayload($token, null);
             $token->delete();
         }

@@ -97,6 +97,15 @@ function createPasswordResetTestSchema(): void
         $table->string('app_version', 32)->nullable();
         $table->string('last_ip', 45)->nullable();
     });
+
+    // Migration 2026_11_29_090000 (jetons révoqués → 401 TOKEN_REVOKED).
+    Schema::dropIfExists('revoked_access_tokens');
+    Schema::create('revoked_access_tokens', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('tokenable_id')->index();
+        $table->string('reason', 40);
+        $table->timestamp('revoked_at')->index();
+    });
     Schema::create('sessions', function (Blueprint $table) {
         $table->string('id')->primary();
         $table->uuid('user_id')->nullable()->index();

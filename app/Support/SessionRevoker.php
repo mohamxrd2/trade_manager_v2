@@ -34,11 +34,14 @@ class SessionRevoker
      */
     public static function revokeTokens(string $userId, ?string $exceptTokenId = null): void
     {
-        PersonalAccessToken::query()
+        $query = PersonalAccessToken::query()
             ->where('tokenable_type', (new User)->getMorphClass())
             ->where('tokenable_id', $userId)
-            ->when($exceptTokenId, fn ($query) => $query->where('id', '!=', $exceptTokenId))
-            ->delete();
+            ->when($exceptTokenId, fn ($query) => $query->where('id', '!=', $exceptTokenId));
+
+        // Les appareils concernés recevront 401 TOKEN_REVOKED (pas « session expirée »).
+        TokenRevocations::record((clone $query)->pluck('id'), $userId, TokenRevocations::SESSIONS_REVOKED);
+        $query->delete();
     }
 
     /**
