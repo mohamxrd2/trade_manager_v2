@@ -76,7 +76,6 @@ Route::middleware(['auth:sanctum', 'active_member', 'must_change_password', 'acc
     
     // Articles routes
     Route::apiResource('articles', ArticleController::class);
-    Route::delete('/articles/all', [ArticleController::class, 'deleteAll']);
     
     // Stock replenishment routes
     Route::post('/articles/{id}/add-stock', [ArticleController::class, 'addStock']);
@@ -102,7 +101,6 @@ Route::middleware(['auth:sanctum', 'active_member', 'must_change_password', 'acc
     Route::put('/transactions/{id}', [TransactionController::class, 'update']);
     Route::delete('/transactions/{id}', [TransactionController::class, 'destroy']);
     Route::post('/transactions/{id}/restore', [TransactionController::class, 'restore']);
-    Route::delete('/transactions/all', [TransactionController::class, 'deleteAll']);
 
     // Operations routes (paniers multi-articles — étape 2)
     Route::get('/operations', [OperationController::class, 'index']);

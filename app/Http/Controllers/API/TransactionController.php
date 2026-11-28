@@ -1152,33 +1152,4 @@ class TransactionController extends Controller
         }
     }
 
-    /**
-     * Delete all transactions for the authenticated user
-     */
-    public function deleteAll(): JsonResponse
-    {
-        try {
-            $userId = CurrentAccount::id();
-
-            // Compter les transactions avant suppression
-            $count = Transaction::where('user_id', $userId)->count();
-
-            // Supprimer toutes les transactions de l'utilisateur
-            // Les transactions liées aux articles seront gérées par les événements du modèle
-            Transaction::where('user_id', $userId)->delete();
-
-            return response()->json([
-                'success' => true,
-                'message' => "{$count} transaction(s) supprimée(s) avec succès",
-                'count' => $count
-            ], 200);
-
-        } catch (\Exception $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Erreur lors de la suppression des transactions',
-                'error' => $e->getMessage()
-            ], 500);
-        }
-    }
 }
