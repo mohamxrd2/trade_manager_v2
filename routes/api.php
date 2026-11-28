@@ -34,6 +34,15 @@ use Illuminate\Support\Facades\Route;
 |
 */
 
+// Identifiants : toutes les ressources utilisent des UUID. Un {id}, {article}
+// ou {client} qui n'est pas un UUID ne correspond à AUCUNE route → 404 propre,
+// avant toute requête SQL (sinon PostgreSQL rejette la valeur : erreur 500).
+// Contrainte globale : s'applique aussi aux routes ajoutées plus tard ici.
+// Non concernés : {provider}, {code} (code-barres), {kind}, {ownerId} ("me").
+Route::pattern('id', '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}');
+Route::pattern('article', '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}');
+Route::pattern('client', '[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}');
+
 // Public routes (no authentication required)
 // Note: La route /sanctum/csrf-cookie est gérée automatiquement par Sanctum
 
