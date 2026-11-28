@@ -6,6 +6,9 @@ use App\Models\User;
 use App\Models\Variation;
 use App\Observers\VariationObserver;
 use App\Support\Permissions;
+use Dedoc\Scramble\Scramble;
+use Dedoc\Scramble\Support\Generator\OpenApi;
+use Dedoc\Scramble\Support\Generator\SecurityScheme;
 use Illuminate\Console\Events\CommandStarting;
 use Illuminate\Support\ServiceProvider;
 use Illuminate\Support\Facades\Cookie;
@@ -23,6 +26,27 @@ class AppServiceProvider extends ServiceProvider
     private const FORBIDDEN_OUTSIDE_LOCAL = ['migrate:fresh', 'db:wipe', 'db:seed'];
 
     /**
+     * Environnements où la documentation OpenAPI (/docs/api, /docs/api.json)
+     * est servie. Jamais en production.
+     */
+    public const API_DOCS_ENVIRONMENTS = ['local', 'staging'];
+
+    /**
+     * Register any application services.
+     */
+    public function register(): void
+    {
+        // Documentation OpenAPI (Scramble) : en production, les routes
+        // /docs/* ne sont même pas déclarées (404). Fait dans register()
+        // pour passer avant le boot du paquet, qui enregistre les routes.
+        // config('app.env') (= APP_ENV, déjà chargée à ce stade) plutôt que
+        // environment() : testable en changeant seulement la config.
+        if (config('app.env') === 'production') {
+            Scramble::ignoreDefaultRoutes();
+        }
+    }
+
+    /**
      * Bootstrap any application services.
      */
     public function boot(): void
@@ -32,6 +56,7 @@ class AppServiceProvider extends ServiceProvider
         $this->guardStagingDatabase();
         $this->guardDestructiveCommandsOutsideLocal();
         $this->registerPermissionGate();
+        $this->configureApiDocs();
 
         // En production, forcer HTTPS si nécessaire
         if (env('APP_ENV') === 'production' && env('FORCE_HTTPS', false)) {
@@ -65,6 +90,20 @@ class AppServiceProvider extends ServiceProvider
      * (Policy correspondante, qui vérifie elle-même le compte ET la
      * permission — y compris pour le propriétaire).
      */
+    /**
+     * Documentation OpenAPI : accès (seconde barrière après register()) et
+     * schéma d'authentification Bearer (jeton Sanctum de l'app mobile) pour
+     * que le client Dart généré envoie `Authorization: Bearer …`.
+     */
+    private function configureApiDocs(): void
+    {
+        Gate::define('viewApiDocs', fn (?User $user = null) => in_array(config('app.env'), self::API_DOCS_ENVIRONMENTS, true));
+
+        Scramble::configure()->withDocumentTransformers(function (OpenApi $openApi) {
+            $openApi->secure(SecurityScheme::http('bearer'));
+        });
+    }
+
     private function registerPermissionGate(): void
     {
         Gate::before(function (User $user, string $ability) {

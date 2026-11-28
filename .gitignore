@@ -30,3 +30,6 @@ docker-data/
 .env.staging
 cookies.txt
 cookies.txt
+
+# Spécification OpenAPI générée (php artisan scramble:export)
+/openapi.json
