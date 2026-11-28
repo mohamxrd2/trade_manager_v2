@@ -44,7 +44,7 @@ Le serveur **garde le prix envoyé par le téléphone** (prix en vigueur au mome
 ## 6. Jetons d'accès (Sanctum)
 
 - Durée de vie **90 jours, prolongée à l'usage** (expiration glissante).
-- **5 appareils maximum par utilisateur** (au-delà : refuser ou révoquer le plus ancien — à préciser à l'étape 4).
+- **5 appareils maximum par utilisateur.** Au 6e : l'appareil utilisé **le moins récemment** est déconnecté automatiquement (son jeton est supprimé) et la réponse de connexion le signale (`revoked_devices`). Se reconnecter depuis le même appareil (`device_id`) remplace son jeton sans compter un appareil de plus. *(Décidé le 2026-11-28.)*
 - Pas de limite « un appareil par caissier ».
 - Une erreur 401 ne supprime **jamais** les ventes en attente sur le téléphone : reconnexion puis synchro.
 

@@ -50,7 +50,11 @@ return [
     |
     */
 
-    'expiration' => 43200, // 12 heures
+    // null : pas de limite GLOBALE comptée depuis la création du jeton (l'ancienne
+    // valeur 43200 = 30 jours, et non « 12 heures »). Chaque jeton de l'app mobile
+    // porte son propre expires_at, prolongé à l'usage (config/mobile.php,
+    // AppServiceProvider). Les sessions web (cookies) ne sont pas concernées.
+    'expiration' => null,
 
     /*
     |--------------------------------------------------------------------------

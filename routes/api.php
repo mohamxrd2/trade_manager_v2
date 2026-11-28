@@ -10,6 +10,7 @@ use App\Http\Controllers\API\CompanyController;
 use App\Http\Controllers\API\HealthController;
 use App\Http\Controllers\API\InvoiceController;
 use App\Http\Controllers\API\MeController;
+use App\Http\Controllers\API\MobileTokenController;
 use App\Http\Controllers\API\NotificationController;
 use App\Http\Controllers\API\OnboardingController;
 use App\Http\Controllers\API\OperationController;
@@ -53,6 +54,10 @@ Route::post('/register', [AuthController::class, 'register'])->middleware('throt
 Route::post('/register/verify', [AuthController::class, 'verifyRegistration'])->middleware('throttle:10,1');
 Route::post('/register/resend-code', [AuthController::class, 'resendRegistrationCode'])->middleware('throttle:3,1');
 Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:8,1');
+// App mobile : connexion par jeton (un jeton par appareil) — voir MobileTokenController.
+// Limite par IP plus large que /login (réseaux mobiles : beaucoup d'utilisateurs
+// derrière une même IP) ; la limite de 5 échecs par identifiant + IP s'applique en plus.
+Route::post('/auth/token', [MobileTokenController::class, 'issue'])->middleware('throttle:30,1')->name('auth.token');
 // Mot de passe oublié — limites par e-mail et par IP dans le contrôleur.
 Route::post('/password/forgot', [PasswordResetController::class, 'forgot'])->middleware('throttle:10,1');
 Route::post('/password/verify', [PasswordResetController::class, 'verify'])->middleware('throttle:10,1');
@@ -81,6 +86,12 @@ Route::post('/auth/{provider}/exchange', [SocialAuthController::class, 'exchange
 // Protected routes (authentication required)
 Route::middleware(['auth:sanctum', 'active_member', 'must_change_password', 'account.guard'])->group(function () {
     Route::post('/logout', [AuthController::class, 'logout'])->name('logout');
+
+    // App mobile : jeton de CET appareil (renouvellement, déconnexion) et mes appareils.
+    Route::post('/auth/token/refresh', [MobileTokenController::class, 'refresh'])->name('auth.token.refresh');
+    Route::post('/auth/token/logout', [MobileTokenController::class, 'logout'])->name('auth.token.logout');
+    Route::get('/auth/devices', [MobileTokenController::class, 'devices'])->name('auth.devices');
+    Route::delete('/auth/devices/{id}', [MobileTokenController::class, 'revokeDevice'])->name('auth.devices.revoke');
     Route::get('/user', [AuthController::class, 'user'])->name('user');
     
     // Articles routes
