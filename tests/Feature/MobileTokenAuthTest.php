@@ -812,3 +812,24 @@ test('messages traduits (Accept-Language) ; le web en cookies garde son 401 habi
     $web = $this->getJson('/api/user')->assertStatus(401);
     expect($web->json())->not->toHaveKey('code');
 });
+
+test('purge planifiée : chaque nuit, tokens:prune-revoked supprime les révocations de plus de 90 jours', function () {
+    $events = collect(app(Schedule::class)->events())->filter(fn ($event) => str_contains((string) $event->command, 'tokens:prune-revoked --days=90'));
+    expect($events)->toHaveCount(1);
+    expect($events->first()->expression)->toBe('0 0 * * *');
+
+    $owner = mtOwner('RV7');
+    foreach (['a' => 120, 'b' => 91, 'c' => 89, 'd' => 0] as $suffix => $daysAgo) {
+        DB::table('revoked_access_tokens')->insert([
+            'id' => (string) Str::uuid(),
+            'tokenable_id' => $owner->id,
+            'reason' => 'device_limit',
+            'revoked_at' => now()->subDays($daysAgo),
+        ]);
+    }
+
+    Artisan::call('tokens:prune-revoked', ['--days' => 90]);
+
+    $left = DB::table('revoked_access_tokens')->pluck('revoked_at')->map(fn ($d) => (int) round(now()->diffInDays($d, true)))->sort()->values()->all();
+    expect($left)->toBe([0, 89]);
+});

@@ -37,11 +37,15 @@ class TokenRevocations
         }
 
         DB::table('revoked_access_tokens')->upsert($rows, ['id'], ['reason', 'revoked_at']);
+    }
 
-        // Au-delà de la durée de vie d'un jeton, l'appareil serait de toute façon expiré.
-        DB::table('revoked_access_tokens')
-            ->where('revoked_at', '<', $now->copy()->subDays((int) config('mobile.token_lifetime_days') + 1))
-            ->delete();
+    /**
+     * Supprime les révocations de plus de `$days` jours (tâche planifiée de
+     * minuit, `tokens:prune-revoked`) : un jeton ne vit pas plus de 90 jours.
+     */
+    public static function prune(int $days = 90): int
+    {
+        return DB::table('revoked_access_tokens')->where('revoked_at', '<', now()->subDays($days))->delete();
     }
 
     /**

@@ -13,3 +13,14 @@ Artisan::command('inspire', function () {
 // Exécuté par `php artisan schedule:work` (programme « scheduler » de
 // docker/supervisord.conf).
 Schedule::command('sanctum:prune-expired --hours=24')->daily()->withoutOverlapping();
+
+// App mobile — purge quotidienne des jetons révoqués notés pour répondre
+// 401 TOKEN_REVOKED (App\Support\TokenRevocations) : au-delà de 90 jours,
+// un jeton aurait de toute façon expiré, la ligne ne sert plus.
+Artisan::command('tokens:prune-revoked {--days=90}', function () {
+    $days = (int) $this->option('days');
+    $deleted = \App\Support\TokenRevocations::prune($days);
+    $this->info("{$deleted} révocation(s) de plus de {$days} jours supprimée(s).");
+})->purpose('Supprime les révocations de jetons de plus de N jours (90 par défaut)');
+
+Schedule::command('tokens:prune-revoked --days=90')->daily()->withoutOverlapping();
