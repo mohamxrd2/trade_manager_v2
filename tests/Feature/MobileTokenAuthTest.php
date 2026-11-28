@@ -619,6 +619,29 @@ test('90 jours prolongés à l’usage : l’échéance repart à chaque utilisa
     $this->withToken($token)->getJson('/api/user')->assertStatus(401);
 });
 
+test('jeton jamais utilisé : accepté jusqu’à 90 jours, refusé (401) juste après — sanctum.expiration est null', function () {
+    expect(config('sanctum.expiration'))->toBeNull();
+
+    $owner = mtOwner('T');
+    $unused = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'Jamais utilisé']))->json('data.token');
+    $atLimit = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'Utilisé à 89 jours']))->json('data.token');
+
+    // 89 jours sans aucune requête : encore valide, et cette utilisation le prolonge.
+    $this->travel(89)->days();
+    mtFresh();
+    $this->withToken($atLimit)->getJson('/api/user')->assertOk();
+
+    // 90 jours + 1 minute sans aucune requête : refusé.
+    $this->travel(1)->days();
+    $this->travel(1)->minutes();
+    mtFresh();
+    $this->withToken($unused)->getJson('/api/user')->assertStatus(401);
+
+    // L'autre, prolongé au 89e jour, reste valide.
+    mtFresh();
+    $this->withToken($atLimit)->getJson('/api/user')->assertOk();
+});
+
 test('aucune limite globale depuis la création : un jeton de 200 jours encore valide reste accepté', function () {
     expect(config('sanctum.expiration'))->toBeNull();
 
