@@ -1,0 +1,669 @@
+<?php
+
+use App\Mail\RegistrationVerificationCode;
+use App\Models\Company;
+use App\Models\PersonalAccessToken;
+use App\Models\User;
+use App\Services\VerificationCodes;
+use Illuminate\Console\Scheduling\Schedule;
+use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Hash;
+use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+
+/*
+|--------------------------------------------------------------------------
+| feat/mobile-token-auth — connexion de l'app mobile par jeton (un par appareil).
+|
+| A. POST /api/auth/token : identifiants, suspension, e-mail non vérifié,
+|    must_change_password, limites — comme le web.
+| B. Appareils : même appareil remplacé, 5 maximum (le moins récemment
+|    utilisé est déconnecté), liste et révocation.
+| C. Renouvellement, déconnexion, durée de vie glissante, purge planifiée.
+| D. Le web (cookies) ne change pas.
+|
+| Schéma minimal identique à TeamEquipeV2Test (SQLite ET Postgres).
+|--------------------------------------------------------------------------
+*/
+function createMobileTokenTestSchema(): void
+{
+    foreach ([
+        'activity_logs', 'member_permissions', 'sessions', 'notifications', 'transactions',
+        'invoices', 'stock_replenishments', 'personal_access_tokens',
+        'operations', 'operation_counters', 'collaborators', 'variations', 'articles',
+        'user_settings', 'companies', 'users',
+    ] as $table) {
+        Schema::dropIfExists($table);
+    }
+
+    Schema::create('users', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('account_id')->nullable();
+        $table->string('role')->nullable();
+        $table->string('first_name');
+        $table->string('last_name');
+        $table->string('username')->unique();
+        $table->string('email')->nullable()->unique();
+        $table->string('phone')->nullable();
+        $table->string('password');
+        $table->decimal('company_share', 5, 2)->default(100.00);
+        $table->string('profile_image')->nullable();
+        $table->string('provider')->default('local');
+        $table->string('provider_id')->nullable();
+        $table->boolean('must_change_password')->default(false);
+        $table->string('status')->default('active');
+        $table->timestamp('last_login_at')->nullable();
+        $table->timestamp('email_verified_at')->nullable();
+        $table->rememberToken();
+        $table->timestamps();
+    });
+
+    Schema::create('sessions', function (Blueprint $table) {
+        $table->string('id')->primary();
+        $table->uuid('user_id')->nullable()->index();
+        $table->string('ip_address', 45)->nullable();
+        $table->text('user_agent')->nullable();
+        $table->longText('payload');
+        $table->integer('last_activity')->index();
+    });
+
+    Schema::create('companies', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id')->unique();
+        $table->string('name');
+        $table->string('code')->nullable()->unique();
+        $table->string('sector')->nullable();
+        $table->text('headquarters')->nullable();
+        $table->string('email')->nullable();
+        $table->string('phone')->nullable();
+        $table->string('legal_status')->nullable();
+        $table->string('bank_account_number')->nullable();
+        $table->string('tax_id')->nullable();
+        $table->string('logo')->nullable();
+        $table->timestamps();
+    });
+
+    Schema::create('user_settings', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id')->unique();
+        $table->string('currency')->default('FCFA');
+        $table->integer('low_stock_threshold')->default(80);
+        $table->string('language')->default('fr');
+        $table->boolean('notify_stock_low')->default(true);
+        $table->boolean('notify_invoice_paid')->default(true);
+        $table->boolean('notify_invoice_overdue')->default(true);
+        $table->boolean('notify_team_joined')->default(true);
+        $table->timestamps();
+    });
+
+    Schema::create('articles', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id');
+        $table->string('name');
+        $table->decimal('sale_price', 15, 2);
+        $table->decimal('price_max', 15, 2)->nullable();
+        $table->integer('quantity');
+        $table->string('type');
+        $table->string('image')->nullable();
+        $table->timestamps();
+    });
+
+    Schema::create('variations', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('article_id');
+        $table->string('name');
+        $table->integer('quantity');
+        $table->decimal('price', 15, 2)->nullable();
+        $table->decimal('cost_price', 15, 2)->nullable();
+        $table->unsignedInteger('low_stock_threshold')->nullable();
+        $table->string('image')->nullable();
+        $table->timestamps();
+        $table->softDeletes();
+    });
+
+    Schema::create('collaborators', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id');
+        $table->uuid('user_id_member')->nullable();
+        $table->string('name');
+        $table->string('phone', 20)->nullable();
+        $table->string('email')->nullable();
+        $table->decimal('part', 5, 2);
+        $table->decimal('wallet', 15, 2)->default(0);
+        $table->string('image')->nullable();
+        $table->timestamps();
+    });
+
+    Schema::create('operation_counters', function (Blueprint $table) {
+        $table->id();
+        $table->uuid('user_id');
+        $table->string('prefix', 1);
+        $table->date('day');
+        $table->unsignedInteger('last_value')->default(0);
+        $table->timestamps();
+        $table->unique(['user_id', 'prefix', 'day']);
+    });
+
+    Schema::create('operations', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id');
+        $table->uuid('created_by_user_id')->nullable();
+        $table->string('created_by_name')->nullable();
+        $table->string('created_by_role', 32)->nullable();
+        $table->string('type');
+        $table->string('code');
+        $table->string('payment_method')->nullable();
+        $table->decimal('total_amount', 12, 2);
+        $table->decimal('amount_received', 12, 2)->nullable();
+        $table->decimal('change_given', 12, 2)->nullable();
+        $table->uuid('client_id')->nullable();
+        $table->uuid('invoice_id')->nullable();
+        $table->text('note')->nullable();
+        $table->timestamp('occurred_at');
+        $table->string('idempotency_key')->nullable();
+        $table->timestamps();
+        $table->softDeletes();
+
+        $table->unique(['user_id', 'code']);
+        $table->unique(['user_id', 'idempotency_key']);
+    });
+
+    Schema::create('transactions', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id');
+        $table->uuid('article_id')->nullable();
+        $table->uuid('variable_id')->nullable();
+        $table->uuid('invoice_id')->nullable();
+        $table->string('name');
+        $table->integer('quantity')->nullable();
+        $table->decimal('amount', 15, 2);
+        $table->decimal('sale_price', 15, 2)->nullable();
+        $table->string('type');
+        $table->string('idempotency_key')->nullable();
+        $table->string('funding_source')->nullable();
+        $table->uuid('collaborator_id')->nullable();
+        $table->string('payment_method')->nullable();
+        $table->text('note')->nullable();
+        $table->uuid('operation_id')->nullable();
+        $table->timestamps();
+        $table->softDeletes();
+    });
+
+    Schema::create('notifications', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id');
+        $table->string('type')->default('info');
+        $table->string('title');
+        $table->text('message');
+        $table->boolean('read')->default(false);
+        $table->uuid('article_id')->nullable();
+        $table->string('action_url')->nullable();
+        $table->timestamps();
+    });
+
+    Schema::create('member_permissions', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('user_id');
+        $table->string('permission');
+        $table->boolean('granted');
+        $table->timestamps();
+        $table->unique(['user_id', 'permission']);
+    });
+
+    Schema::create('activity_logs', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->uuid('account_id');
+        $table->uuid('user_id')->nullable();
+        $table->string('user_name')->nullable();
+        $table->string('action');
+        $table->string('subject_type')->nullable();
+        $table->uuid('subject_id')->nullable();
+        $table->json('details')->nullable();
+        $table->timestamp('created_at')->useCurrent();
+    });
+    // Seulement ce que touche la suppression définitive d'un membre
+    // (TeamService::deleteMemberPermanently()).
+    Schema::create('personal_access_tokens', function (Blueprint $table) {
+        $table->uuid('id')->primary();
+        $table->string('tokenable_type');
+        $table->uuid('tokenable_id');
+        $table->string('name');
+        $table->string('token', 64)->unique();
+        $table->text('abilities')->nullable();
+        $table->timestamp('last_used_at')->nullable();
+        $table->timestamp('expires_at')->nullable();
+        $table->timestamps();
+        // Migration 2026_11_28_090000 (app mobile : un jeton par appareil).
+        $table->uuid('device_id')->nullable();
+        $table->string('device_name', 100)->nullable();
+        $table->string('platform', 20)->nullable();
+        $table->string('app_version', 32)->nullable();
+        $table->string('last_ip', 45)->nullable();
+    });
+    foreach (['invoices', 'stock_replenishments'] as $table) {
+        Schema::create($table, function (Blueprint $table) {
+            $table->uuid('id')->primary();
+            $table->uuid('user_id');
+            $table->uuid('created_by_user_id')->nullable();
+            $table->string('created_by_name')->nullable();
+            $table->timestamps();
+        });
+    }
+}
+
+beforeEach(function () {
+    config(['database.connections.sqlite.database' => ':memory:']);
+    DB::purge('sqlite');
+
+    createMobileTokenTestSchema();
+    Cache::flush();
+});
+
+function mtOwner(string $tag, bool $verified = true): User
+{
+    $owner = User::create([
+        'first_name' => 'Propriétaire',
+        'last_name' => $tag,
+        'username' => 'owner_' . $tag . '_' . Str::random(6),
+        'email' => 'owner_' . strtolower($tag) . '_' . Str::random(6) . '@example.test',
+        'password' => Hash::make('Password123!'),
+    ]);
+    if ($verified) {
+        $owner->forceFill(['email_verified_at' => now()])->save();
+    }
+
+    Company::create([
+        'user_id' => $owner->id,
+        'name' => 'Entreprise ' . $tag,
+        'code' => 'CODE' . strtoupper($tag) . Str::upper(Str::random(4)),
+        'email' => 'contact_' . strtolower($tag) . '@example.test',
+    ]);
+
+    return $owner;
+}
+
+function mtMember(User $owner, array $overrides = []): User
+{
+    return User::create(array_merge([
+        'account_id' => $owner->id,
+        'first_name' => 'Membre',
+        'last_name' => 'Caissier',
+        'username' => 'member_' . Str::random(8),
+        'password' => Hash::make('123456'),
+        'role' => 'cashier',
+        'must_change_password' => false,
+        'status' => 'active',
+        'company_share' => 0,
+    ], $overrides));
+}
+
+/** Corps de POST /api/auth/token pour un appareil. */
+function mtDevice(string $login, string $password, array $overrides = []): array
+{
+    return array_merge([
+        'login' => $login,
+        'password' => $password,
+        'device_id' => (string) Str::uuid(),
+        'device_name' => 'Téléphone de test',
+        'platform' => 'android',
+        'app_version' => '1.0.0',
+    ], $overrides);
+}
+
+function mtTokens(User $user)
+{
+    return PersonalAccessToken::where('tokenable_id', $user->id);
+}
+
+function mtFresh(): void
+{
+    app('auth')->forgetGuards();
+}
+
+/*
+|--------------------------------------------------------------------------
+| A. POST /api/auth/token
+|--------------------------------------------------------------------------
+*/
+
+test('propriétaire : e-mail + mot de passe → jeton pour cet appareil, utilisable en Bearer', function () {
+    $owner = mtOwner('A');
+    $body = mtDevice($owner->email, 'Password123!', ['device_name' => 'iPhone de Awa', 'platform' => 'ios', 'app_version' => '1.2.3']);
+
+    $response = $this->postJson('/api/auth/token', $body)->assertCreated();
+
+    expect($response->json('data.token_type'))->toBe('Bearer');
+    expect($response->json('data.user.id'))->toBe($owner->id);
+    expect($response->json('data.user.is_owner'))->toBeTrue();
+    expect($response->json('data.device'))->toMatchArray([
+        'device_id' => $body['device_id'], 'device_name' => 'iPhone de Awa', 'platform' => 'ios', 'app_version' => '1.2.3', 'is_current' => true,
+    ]);
+    expect($response->json('data.revoked_devices'))->toBe([]);
+
+    // Échéance à 90 jours, en UTC ISO 8601.
+    $expiresAt = \Illuminate\Support\Carbon::parse($response->json('data.expires_at'));
+    expect($response->json('data.expires_at'))->toEndWith('+00:00');
+    expect(abs($expiresAt->diffInDays(now()->addDays(90))))->toBeLessThan(1);
+
+    $token = mtTokens($owner)->sole();
+    expect($token->device_id)->toBe($body['device_id']);
+    expect($token->last_ip)->toBe('127.0.0.1');
+
+    $this->withToken($response->json('data.token'))->getJson('/api/user')->assertOk()->assertJsonPath('id', $owner->id);
+    // Aucune session web ouverte par la connexion mobile.
+    expect(DB::table('sessions')->count())->toBe(0);
+});
+
+test('membre : identifiant + code → jeton ; même représentation que le web (champs financiers masqués)', function () {
+    $member = mtMember(mtOwner('B'), ['password' => Hash::make('654321')]);
+
+    $response = $this->postJson('/api/auth/token', mtDevice($member->username, '654321'))->assertCreated();
+
+    $user = $response->json('data.user');
+    expect($user['id'])->toBe($member->id);
+    expect($user['is_owner'])->toBeFalse();
+    expect($user['permissions'])->toContain('sales.create')->not->toContain('wallet.view_balance');
+    expect($user['my_day'])->toBeArray();
+    foreach (['balance', 'total_sale', 'wallet', 'company_share'] as $field) {
+        expect($user)->not->toHaveKey($field);
+    }
+    expect(DB::table('activity_logs')->where('user_id', $member->id)->where('action', 'team.member_login')->count())->toBe(1);
+});
+
+test('identifiants invalides → 401, sans jeton ; 5 échecs → 429, compteur partagé avec le web', function () {
+    $owner = mtOwner('C');
+
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'mauvais'))->assertStatus(401);
+    $this->postJson('/api/auth/token', mtDevice('inconnu@example.test', 'x'))->assertStatus(401);
+
+    // Le web et le mobile comptent ensemble (même identifiant, même IP).
+    for ($i = 0; $i < 2; $i++) {
+        $this->withHeader('Referer', 'http://localhost')->postJson('/api/login', ['login' => $owner->email, 'password' => 'mauvais'])->assertStatus(401);
+    }
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'mauvais'))->assertStatus(401);
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'mauvais'))->assertStatus(401);
+
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))
+        ->assertStatus(429)
+        ->assertJsonPath('code', 'TOO_MANY_ATTEMPTS');
+
+    expect(mtTokens($owner)->count())->toBe(0);
+});
+
+test('membre suspendu → 403 ACCOUNT_SUSPENDED, sans jeton', function () {
+    $member = mtMember(mtOwner('D'), ['password' => Hash::make('222222'), 'status' => 'suspended']);
+
+    $this->postJson('/api/auth/token', mtDevice($member->username, '222222'))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'ACCOUNT_SUSPENDED');
+
+    expect(mtTokens($member)->count())->toBe(0);
+});
+
+test('e-mail non vérifié → 403 EMAIL_NOT_VERIFIED + code envoyé ; après /register/verify (sans session), le jeton est délivré', function () {
+    Mail::fake();
+    $owner = mtOwner('E', verified: false);
+
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'EMAIL_NOT_VERIFIED')
+        ->assertJsonPath('data.email', $owner->email)
+        ->assertJsonPath('data.expires_in', 600);
+
+    expect(mtTokens($owner)->count())->toBe(0);
+    Mail::assertSent(RegistrationVerificationCode::class);
+
+    $code = Cache::get(VerificationCodes::key(strtolower($owner->email)))['code'];
+
+    // L'app n'a pas de session (pas de Referer) : avant, 500 ici.
+    $this->postJson('/api/register/verify', ['email' => $owner->email, 'code' => $code])->assertCreated();
+    expect($owner->fresh()->email_verified_at)->not->toBeNull();
+
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->assertCreated();
+});
+
+test('must_change_password : jeton délivré, tout est bloqué sauf changer son code, /user, renouveler et se déconnecter', function () {
+    $member = mtMember(mtOwner('F'), ['password' => Hash::make('111111'), 'must_change_password' => true]);
+
+    $response = $this->postJson('/api/auth/token', mtDevice($member->username, '111111'))->assertCreated();
+    expect($response->json('data.user.must_change_password'))->toBeTrue();
+    $token = $response->json('data.token');
+
+    $this->withToken($token)->getJson('/api/articles')->assertStatus(403)->assertJsonPath('code', 'MUST_CHANGE_PASSWORD');
+    $this->withToken($token)->getJson('/api/auth/devices')->assertStatus(403)->assertJsonPath('code', 'MUST_CHANGE_PASSWORD');
+    $this->withToken($token)->getJson('/api/user')->assertOk();
+
+    $refreshed = $this->withToken($token)->postJson('/api/auth/token/refresh')->assertOk()->json('data.token');
+    mtFresh();
+
+    $this->withToken($refreshed)->postJson('/api/me/change-code', [
+        'current_password' => '111111',
+        'new_password' => 'un-code-plus-long',
+        'new_password_confirmation' => 'un-code-plus-long',
+    ])->assertOk();
+    mtFresh();
+
+    // Le jeton de l'appareil qui a changé le code reste valide.
+    $this->withToken($refreshed)->getJson('/api/articles')->assertOk();
+});
+
+test('validation : appareil obligatoire, plateforme et version contrôlées', function (array $override, string $field) {
+    $owner = mtOwner('G');
+
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', $override))
+        ->assertStatus(422)
+        ->assertJsonValidationErrors($field);
+})->with([
+    'sans device_id' => [['device_id' => null], 'device_id'],
+    'device_id non UUID' => [['device_id' => 'abc'], 'device_id'],
+    'sans nom' => [['device_name' => ''], 'device_name'],
+    'plateforme inconnue' => [['platform' => 'windows'], 'platform'],
+    'version invalide' => [['app_version' => 'v1'], 'app_version'],
+    'sans identifiant' => [['login' => null], 'login'],
+]);
+
+/*
+|--------------------------------------------------------------------------
+| B. Appareils
+|--------------------------------------------------------------------------
+*/
+
+test('se reconnecter depuis le même appareil remplace son jeton', function () {
+    $owner = mtOwner('H');
+    $body = mtDevice($owner->email, 'Password123!');
+
+    $first = $this->postJson('/api/auth/token', $body)->assertCreated()->json('data.token');
+    $this->postJson('/api/auth/token', $body)->assertCreated();
+
+    expect(mtTokens($owner)->count())->toBe(1);
+    mtFresh();
+    $this->withToken($first)->getJson('/api/user')->assertStatus(401);
+});
+
+test('6e appareil : celui utilisé le moins récemment est déconnecté, et signalé dans la réponse', function () {
+    $owner = mtOwner('I');
+    $tokens = [];
+    foreach (range(1, 5) as $n) {
+        $this->travelTo(now()->subDays(10 - $n));
+        $tokens[$n] = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => "Téléphone {$n}"]))
+            ->assertCreated()->json('data.token');
+        $this->travelBack();
+    }
+
+    // Le n°1 est utilisé récemment : c'est le n°2 qui est le moins récent.
+    $this->withToken($tokens[1])->getJson('/api/user')->assertOk();
+    mtFresh();
+
+    $response = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'Téléphone 6']))->assertCreated();
+
+    expect(collect($response->json('data.revoked_devices'))->pluck('device_name')->all())->toBe(['Téléphone 2']);
+    expect(mtTokens($owner)->count())->toBe(5);
+    expect(mtTokens($owner)->pluck('device_name')->sort()->values()->all())
+        ->toBe(['Téléphone 1', 'Téléphone 3', 'Téléphone 4', 'Téléphone 5', 'Téléphone 6']);
+
+    mtFresh();
+    $this->withToken($tokens[2])->getJson('/api/user')->assertStatus(401);
+});
+
+test('mes appareils : liste (appareil courant signalé), révocation des miens uniquement', function () {
+    $owner = mtOwner('J');
+    $other = mtOwner('K');
+    $phone = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'Android']))->json('data.token');
+    $tablet = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'Tablette', 'platform' => 'ios']))->json('data');
+    $this->postJson('/api/auth/token', mtDevice($other->email, 'Password123!'))->assertCreated();
+    $otherTokenId = mtTokens($other)->value('id');
+
+    $list = $this->withToken($phone)->getJson('/api/auth/devices')->assertOk()->json('data');
+    expect(collect($list)->pluck('device_name')->sort()->values()->all())->toBe(['Android', 'Tablette']);
+    expect(collect($list)->firstWhere('device_name', 'Android')['is_current'])->toBeTrue();
+    expect(collect($list)->firstWhere('device_name', 'Tablette')['is_current'])->toBeFalse();
+    expect(collect($list)->first())->not->toHaveKey('token');
+
+    // L'appareil d'un autre compte : introuvable.
+    $this->withToken($phone)->deleteJson("/api/auth/devices/{$otherTokenId}")->assertNotFound();
+    expect(mtTokens($other)->count())->toBe(1);
+
+    $this->withToken($phone)->deleteJson("/api/auth/devices/{$tablet['device']['id']}")->assertOk();
+    mtFresh();
+    $this->withToken($tablet['token'])->getJson('/api/user')->assertStatus(401);
+});
+
+test('le web (session) voit et révoque aussi les appareils du compte connecté', function () {
+    $owner = mtOwner('L');
+    $phone = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+
+    $this->withHeader('Referer', 'http://localhost');
+    $this->postJson('/api/login', ['login' => $owner->email, 'password' => 'Password123!'])->assertOk();
+
+    $list = $this->getJson('/api/auth/devices')->assertOk()->json('data');
+    expect($list)->toHaveCount(1);
+    expect($list[0]['is_current'])->toBeFalse();
+
+    $this->deleteJson("/api/auth/devices/{$phone['device']['id']}")->assertOk();
+    expect(mtTokens($owner)->count())->toBe(0);
+});
+
+/*
+|--------------------------------------------------------------------------
+| C. Renouvellement, déconnexion, durée de vie, purge
+|--------------------------------------------------------------------------
+*/
+
+test('renouvellement : nouveau jeton pour le même appareil, l’ancien ne marche plus', function () {
+    $owner = mtOwner('M');
+    $issued = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'Pixel', 'app_version' => '1.0.0']))->json('data');
+
+    $refreshed = $this->withToken($issued['token'])->postJson('/api/auth/token/refresh', ['app_version' => '1.1.0'])->assertOk()->json('data');
+
+    expect($refreshed['token'])->not->toBe($issued['token']);
+    expect($refreshed['device'])->toMatchArray(['device_id' => $issued['device']['device_id'], 'device_name' => 'Pixel', 'app_version' => '1.1.0', 'is_current' => true]);
+    expect(mtTokens($owner)->count())->toBe(1);
+
+    mtFresh();
+    $this->withToken($issued['token'])->getJson('/api/user')->assertStatus(401);
+    mtFresh();
+    $this->withToken($refreshed['token'])->getJson('/api/user')->assertOk();
+});
+
+test('déconnexion de l’appareil : seul son jeton est supprimé', function () {
+    $owner = mtOwner('N');
+    $a = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'A']))->json('data.token');
+    $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => 'B']))->assertCreated();
+
+    $this->withToken($a)->postJson('/api/auth/token/logout')->assertOk();
+
+    expect(mtTokens($owner)->pluck('device_name')->all())->toBe(['B']);
+    mtFresh();
+    $this->withToken($a)->getJson('/api/user')->assertStatus(401);
+});
+
+test('renouveler ou se déconnecter « par jeton » depuis une session web → 400 NOT_A_TOKEN_SESSION', function () {
+    $owner = mtOwner('O');
+    $this->withHeader('Referer', 'http://localhost');
+    $this->postJson('/api/login', ['login' => $owner->email, 'password' => 'Password123!'])->assertOk();
+
+    $this->postJson('/api/auth/token/refresh')->assertStatus(400)->assertJsonPath('code', 'NOT_A_TOKEN_SESSION');
+    $this->postJson('/api/auth/token/logout')->assertStatus(400)->assertJsonPath('code', 'NOT_A_TOKEN_SESSION');
+    $this->getJson('/api/user')->assertOk();
+});
+
+test('90 jours prolongés à l’usage : l’échéance repart à chaque utilisation (au plus une fois par jour)', function () {
+    $owner = mtOwner('P');
+    $token = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data.token');
+    $model = mtTokens($owner)->sole();
+
+    // 80 jours plus tard (reste 10 jours) : une requête repousse l'échéance à +90 jours.
+    $this->travel(80)->days();
+    mtFresh();
+    $this->withToken($token)->withHeader('X-App-Version', '1.4.0')->getJson('/api/user')->assertOk();
+
+    $model->refresh();
+    expect(abs($model->expires_at->diffInHours(now()->addDays(90))))->toBeLessThan(1);
+    expect($model->app_version)->toBe('1.4.0');
+    expect($model->last_used_at)->not->toBeNull();
+
+    // Une heure après : pas de nouvelle prolongation (une écriture par jour au plus).
+    $before = $model->expires_at->copy();
+    $this->travel(1)->hours();
+    mtFresh();
+    $this->withToken($token)->getJson('/api/user')->assertOk();
+    expect($model->refresh()->expires_at->equalTo($before))->toBeTrue();
+
+    // Plus de 90 jours sans l'utiliser : expiré → 401.
+    $this->travel(91)->days();
+    mtFresh();
+    $this->withToken($token)->getJson('/api/user')->assertStatus(401);
+});
+
+test('aucune limite globale depuis la création : un jeton de 200 jours encore valide reste accepté', function () {
+    expect(config('sanctum.expiration'))->toBeNull();
+
+    $owner = mtOwner('Q');
+    $token = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data.token');
+    mtTokens($owner)->update(['created_at' => now()->subDays(200), 'expires_at' => now()->addDays(30)]);
+
+    $this->withToken($token)->getJson('/api/user')->assertOk();
+});
+
+test('purge planifiée : chaque jour, sanctum:prune-expired supprime les jetons expirés depuis plus de 24 h', function () {
+    $events = collect(app(Schedule::class)->events())->filter(fn ($event) => str_contains((string) $event->command, 'sanctum:prune-expired --hours=24'));
+    expect($events)->toHaveCount(1);
+    expect($events->first()->expression)->toBe('0 0 * * *');
+
+    $owner = mtOwner('R');
+    foreach (['valide' => now()->addDays(10), 'expiré hier' => now()->subHours(12), 'expiré depuis longtemps' => now()->subDays(3)] as $name => $expiresAt) {
+        $owner->createToken($name, ['*'], $expiresAt);
+    }
+
+    Artisan::call('sanctum:prune-expired', ['--hours' => 24]);
+
+    expect(mtTokens($owner)->pluck('name')->sort()->values()->all())->toBe(['expiré hier', 'valide']);
+});
+
+/*
+|--------------------------------------------------------------------------
+| D. Le web (cookies) ne change pas
+|--------------------------------------------------------------------------
+*/
+
+test('web : connexion, /user, déconnexion par cookies — aucun jeton créé, aucune échéance touchée', function () {
+    $owner = mtOwner('S');
+    $phone = $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!'))->json('data');
+    $expiresBefore = mtTokens($owner)->value('expires_at');
+
+    $this->withHeader('Referer', 'http://localhost');
+    $this->postJson('/api/login', ['login' => $owner->email, 'password' => 'Password123!'])->assertOk()->assertJsonPath('id', $owner->id);
+    $this->getJson('/api/user')->assertOk()->assertJsonPath('is_owner', true);
+    $this->postJson('/api/logout')->assertOk();
+    mtFresh();
+    $this->getJson('/api/user')->assertStatus(401);
+
+    // Le jeton du téléphone n'a pas bougé.
+    expect(mtTokens($owner)->count())->toBe(1);
+    expect((string) mtTokens($owner)->value('expires_at'))->toBe((string) $expiresBefore);
+    expect(mtTokens($owner)->value('id'))->toBe($phone['device']['id']);
+});

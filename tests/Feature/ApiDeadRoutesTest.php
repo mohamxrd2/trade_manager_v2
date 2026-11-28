@@ -231,6 +231,12 @@ function createDeadRoutesTestSchema(): void
         $table->timestamp('last_used_at')->nullable();
         $table->timestamp('expires_at')->nullable();
         $table->timestamps();
+        // Migration 2026_11_28_090000 (app mobile : un jeton par appareil).
+        $table->uuid('device_id')->nullable();
+        $table->string('device_name', 100)->nullable();
+        $table->string('platform', 20)->nullable();
+        $table->string('app_version', 32)->nullable();
+        $table->string('last_ip', 45)->nullable();
     });
     foreach (['invoices', 'stock_replenishments'] as $table) {
         Schema::create($table, function (Blueprint $table) {

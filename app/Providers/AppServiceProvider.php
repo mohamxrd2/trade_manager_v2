@@ -11,6 +11,7 @@ use Dedoc\Scramble\Support\Generator\OpenApi;
 use Dedoc\Scramble\Support\Generator\SecurityScheme;
 use Illuminate\Console\Events\CommandStarting;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Sanctum\Events\TokenAuthenticated;
 use Illuminate\Support\Facades\Cookie;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Gate;
@@ -57,6 +58,7 @@ class AppServiceProvider extends ServiceProvider
         $this->guardDestructiveCommandsOutsideLocal();
         $this->registerPermissionGate();
         $this->configureApiDocs();
+        $this->extendMobileTokensOnUse();
 
         // En production, forcer HTTPS si nécessaire
         if (env('APP_ENV') === 'production' && env('FORCE_HTTPS', false)) {
@@ -71,6 +73,49 @@ class AppServiceProvider extends ServiceProvider
             // 'none' nécessite Secure=true qui nécessite HTTPS
             // On laisse la configuration par défaut dans config/session.php
         }
+    }
+
+    /**
+     * Documentation OpenAPI : accès (seconde barrière après register()) et
+     * schéma d'authentification Bearer (jeton Sanctum de l'app mobile) pour
+     * que le client Dart généré envoie `Authorization: Bearer …`.
+     */
+    private function configureApiDocs(): void
+    {
+        Gate::define('viewApiDocs', fn (?User $user = null) => in_array(config('app.env'), self::API_DOCS_ENVIRONMENTS, true));
+
+        Scramble::configure()->withDocumentTransformers(function (OpenApi $openApi) {
+            $openApi->secure(SecurityScheme::http('bearer'));
+        });
+    }
+
+    /**
+     * App mobile — jetons « 90 jours prolongés à l'usage » : à chaque requête
+     * authentifiée par jeton, l'échéance repart à config('mobile.token_lifetime_days')
+     * (au plus une fois par config('mobile.token_extend_every_hours')), et la
+     * dernière IP / version de l'app (en-tête X-App-Version) sont notées.
+     * Sanctum enregistre le jeton juste après cet événement (last_used_at) :
+     * une seule écriture. Les sessions web ne déclenchent pas cet événement.
+     */
+    private function extendMobileTokensOnUse(): void
+    {
+        Event::listen(TokenAuthenticated::class, function (TokenAuthenticated $event) {
+            $token = $event->token;
+            $lifetimeDays = (int) config('mobile.token_lifetime_days');
+            $extendEvery = (int) config('mobile.token_extend_every_hours');
+
+            if ($token->expires_at && $token->expires_at->lt(now()->addDays($lifetimeDays)->subHours($extendEvery))) {
+                $token->expires_at = now()->addDays($lifetimeDays);
+            }
+
+            $request = request();
+            $token->last_ip = $request->ip();
+
+            $appVersion = (string) $request->header('X-App-Version', '');
+            if ($appVersion !== '' && strlen($appVersion) <= 32 && preg_match('/^\d+\.\d+\.\d+([+-][0-9A-Za-z.-]+)?$/', $appVersion)) {
+                $token->app_version = $appVersion;
+            }
+        });
     }
 
     /**
@@ -90,20 +135,6 @@ class AppServiceProvider extends ServiceProvider
      * (Policy correspondante, qui vérifie elle-même le compte ET la
      * permission — y compris pour le propriétaire).
      */
-    /**
-     * Documentation OpenAPI : accès (seconde barrière après register()) et
-     * schéma d'authentification Bearer (jeton Sanctum de l'app mobile) pour
-     * que le client Dart généré envoie `Authorization: Bearer …`.
-     */
-    private function configureApiDocs(): void
-    {
-        Gate::define('viewApiDocs', fn (?User $user = null) => in_array(config('app.env'), self::API_DOCS_ENVIRONMENTS, true));
-
-        Scramble::configure()->withDocumentTransformers(function (OpenApi $openApi) {
-            $openApi->secure(SecurityScheme::http('bearer'));
-        });
-    }
-
     private function registerPermissionGate(): void
     {
         Gate::before(function (User $user, string $ability) {

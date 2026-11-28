@@ -4,21 +4,16 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Http\Requests\API\RegisterRequest;
-use App\Mail\RegistrationVerificationCode;
-use App\Models\Company;
 use App\Models\User;
-use App\Models\UserSetting;
+use App\Services\AuthUserPayload;
+use App\Services\VerificationCodes;
 use App\Support\ActivityLogger;
-use App\Support\CurrentAccount;
-use App\Support\Permissions;
 use App\Support\SessionRevoker;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
-use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Facades\RateLimiter;
 
 class AuthController extends Controller
@@ -26,27 +21,12 @@ class AuthController extends Controller
     /**
      * Durée de validité du code de vérification (minutes).
      */
-    private const CODE_TTL_MINUTES = 10;
+    private const CODE_TTL_MINUTES = VerificationCodes::TTL_MINUTES;
 
     /**
      * Nombre maximum de tentatives incorrectes avant invalidation du code.
      */
     private const MAX_ATTEMPTS = 5;
-
-    /**
-     * Champs financiers GLOBAUX du compte masqués dans GET /api/user pour
-     * un membre sans wallet.view_balance — voir user() plus bas.
-     */
-    private const HIDDEN_FINANCIAL_FIELDS = [
-        'balance',
-        'total_sale',
-        'total_expense',
-        'calculated_wallet',
-        'wallet',
-        'total_deposit',
-        'total_withdrawal',
-        'company_share',
-    ];
 
     /**
      * Step 1 de l'inscription : valide les données, génère un code à 5
@@ -170,11 +150,15 @@ class AuthController extends Controller
 
         Cache::forget($key);
 
-        // Connexion automatique après l'inscription
+        // Connexion automatique après l'inscription (web : session). L'app
+        // mobile n'a pas de session : elle demande ensuite un jeton via
+        // POST /api/auth/token — pas de régénération possible ni nécessaire.
         Auth::guard('web')->login($user);
 
         // Régénération de la session pour la sécurité
-        $request->session()->regenerate();
+        if ($request->hasSession()) {
+            $request->session()->regenerate();
+        }
 
         // Même représentation que login et GET /api/user.
         return response()->json($this->userPayload($user), 201);
@@ -224,7 +208,7 @@ class AuthController extends Controller
      */
     private function generateCode(): string
     {
-        return str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+        return VerificationCodes::generate();
     }
 
     /**
@@ -236,16 +220,7 @@ class AuthController extends Controller
      */
     private function sendVerificationCode(string $email, string $code, string $firstName): void
     {
-        dispatch(function () use ($email, $code, $firstName) {
-            try {
-                Mail::to($email)->send(new RegistrationVerificationCode($code, $firstName));
-            } catch (\Throwable $e) {
-                Log::error('Échec envoi email de vérification', [
-                    'email' => $email,
-                    'error' => $e->getMessage(),
-                ]);
-            }
-        })->afterResponse();
+        VerificationCodes::send($email, $code, $firstName);
     }
 
     /**
@@ -253,7 +228,7 @@ class AuthController extends Controller
      */
     private function pendingRegistrationKey(string $email): string
     {
-        return 'pending_registration:' . $email;
+        return VerificationCodes::key($email);
     }
 
     /**
@@ -338,28 +313,11 @@ class AuthController extends Controller
         // email_verified_at=now() à la création, cette garde est une
         // seconde ligne de défense explicite.
         if ($user->isOwner() && !$user->email_verified_at) {
-            $code = $this->generateCode();
-
-            Cache::put($this->pendingRegistrationKey(strtolower($user->email)), [
-                'mode' => 'login_verification',
-                'user_id' => $user->id,
-                'first_name' => $user->first_name,
-                'email' => $user->email,
-                'code' => $code,
-                'attempts' => 0,
-                'expires_at' => now()->addMinutes(self::CODE_TTL_MINUTES)->timestamp,
-            ], now()->addMinutes(self::CODE_TTL_MINUTES + 5));
-
-            $this->sendVerificationCode($user->email, $code, $user->first_name);
-
             return response()->json([
                 'success' => false,
                 'code' => 'EMAIL_NOT_VERIFIED',
                 'message' => 'Votre email n\'est pas vérifié. Un code de vérification vient de vous être envoyé.',
-                'data' => [
-                    'email' => $user->email,
-                    'expires_in' => self::CODE_TTL_MINUTES * 60,
-                ],
+                'data' => VerificationCodes::startLoginVerification($user),
             ], 403);
         }
 
@@ -420,120 +378,9 @@ class AuthController extends Controller
         return response()->json($this->userPayload($user));
     }
 
-    /**
-     * Représentation UNIQUE de l'utilisateur connecté — renvoyée par
-     * GET /api/user ET par POST /api/login. Avant, la connexion renvoyait
-     * le modèle brut : sans permissions ni my_day (le front affichait le
-     * tableau de bord du gérant à un caissier jusqu'au rechargement) et AVEC
-     * les champs financiers globaux qu'un caissier ne doit jamais recevoir.
-     */
+    /** Voir AuthUserPayload::for() (représentation partagée web / app mobile). */
     private function userPayload(User $user): array
     {
-        // Charger l'entreprise/les paramètres DU COMPTE — un membre n'a pas
-        // sa propre entreprise ni ses propres paramètres, il utilise ceux du
-        // propriétaire (voir User::accountId()).
-        $accountId = $user->accountId();
-        $user->setRelation('company', Company::where('user_id', $accountId)->first());
-        $user->setRelation('settings', UserSetting::where('user_id', $accountId)->first());
-
-        $payload = $user->toArray();
-
-        // Totaux du COMPTE (articles, stock, ventes, solde…) : les accesseurs
-        // de User se calculent sur SES propres lignes (user_id = son id) —
-        // pour un membre, ce serait toujours 0 (valeur du stock à 0 pour le
-        // gestionnaire de stock, solde à 0 pour le gérant). On reprend ceux
-        // du propriétaire ; les champs financiers restent masqués plus bas
-        // pour qui n'a pas wallet.view_balance.
-        if ($user->isMember()) {
-            $account = User::find($accountId);
-            if ($account) {
-                $account->setRelation('settings', $user->settings);
-                foreach ($account->getAppends() as $field) {
-                    $payload[$field] = $account->{$field};
-                }
-            }
-        }
-
-        $payload['is_owner'] = $user->isOwner();
-        $payload['permissions'] = Permissions::effectivePermissions($user);
-
-        // Un membre sans wallet.view_balance (ex. caissier) ne doit jamais
-        // voir la position financière GLOBALE du compte — à la place, SA
-        // caisse du jour (chantier "Équipe" étape 2 — voir myDay()). Le
-        // propriétaire et tout membre ayant la permission (manager,
-        // comptable) gardent les champs financiers globaux inchangés et
-        // n'ont pas besoin de my_day (toujours null pour eux).
-        if (!Permissions::userHas($user, Permissions::WALLET_VIEW_BALANCE)) {
-            foreach (self::HIDDEN_FINANCIAL_FIELDS as $field) {
-                unset($payload[$field]);
-            }
-            $payload['my_day'] = $this->myDay($user);
-        } else {
-            $payload['my_day'] = null;
-        }
-
-        return $payload;
-    }
-
-    /**
-     * "Caisse du jour" d'UN membre — ses propres ventes d'aujourd'hui
-     * (heure d'Abidjan), remplace les champs financiers globaux masqués
-     * ci-dessus pour qui n'a pas wallet.view_balance.
-     */
-    private function myDay(User $user): array
-    {
-        $timezone = 'Africa/Abidjan';
-        $start = \Illuminate\Support\Carbon::now($timezone)->startOfDay();
-        $end = \Illuminate\Support\Carbon::now($timezone)->endOfDay();
-
-        $query = fn () => \App\Models\Operation::where('user_id', $user->accountId())
-            ->where('created_by_user_id', $user->id)
-            ->where('type', 'sale')
-            ->whereBetween('occurred_at', [$start, $end]);
-
-        $salesCount = $query()->count();
-        $total = (float) $query()->sum('total_amount');
-
-        $byPaymentMethod = $query()
-            ->selectRaw("COALESCE(payment_method, 'non_precise') as payment_method, SUM(total_amount) as amount, COUNT(*) as count")
-            ->groupBy('payment_method')
-            ->get()
-            ->map(fn ($row) => [
-                'payment_method' => $row->payment_method,
-                'amount' => round((float) $row->amount, 2),
-                'count' => (int) $row->count,
-            ])
-            ->values();
-
-        $lastSales = $query()
-            ->orderByDesc('occurred_at')
-            ->limit(5)
-            ->get(['id', 'code', 'total_amount', 'payment_method', 'occurred_at'])
-            ->map(fn ($operation) => [
-                'id' => $operation->id,
-                'code' => $operation->code,
-                'total_amount' => (float) $operation->total_amount,
-                'payment_method' => $operation->payment_method,
-                'occurred_at' => $operation->occurred_at,
-            ])
-            ->values();
-
-        // Ses dépenses du jour (payées depuis sa caisse) → solde du jour =
-        // ce qu'il a encaissé − ce qu'il a dépensé. Jamais le solde global.
-        $expenses = \App\Models\Operation::where('user_id', $user->accountId())
-            ->where('created_by_user_id', $user->id)
-            ->where('type', 'expense')
-            ->whereBetween('occurred_at', [$start, $end]);
-        $expensesTotal = (float) (clone $expenses)->sum('total_amount');
-
-        return [
-            'sales_count' => $salesCount,
-            'total' => round($total, 2),
-            'expenses_count' => (clone $expenses)->count(),
-            'expenses_total' => round($expensesTotal, 2),
-            'balance' => round($total - $expensesTotal, 2),
-            'by_payment_method' => $byPaymentMethod,
-            'last_sales' => $lastSales,
-        ];
+        return AuthUserPayload::for($user);
     }
 }

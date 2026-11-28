@@ -14,7 +14,9 @@ use Symfony\Component\HttpFoundation\Response;
  */
 class EnsureNotMustChangePassword
 {
-    private const ALWAYS_ALLOWED = ['team.change-password', 'logout', 'user'];
+    // auth.token.* : l'app mobile doit pouvoir se déconnecter et renouveler
+    // son jeton tant que le code n'est pas changé (comme logout sur le web).
+    private const ALWAYS_ALLOWED = ['team.change-password', 'logout', 'user', 'auth.token.logout', 'auth.token.refresh'];
 
     public function handle(Request $request, Closure $next): Response
     {
