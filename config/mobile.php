@@ -20,4 +20,9 @@ return [
     'max_devices' => (int) env('MOBILE_MAX_DEVICES', 5),
 
     'platforms' => ['android', 'ios'],
+
+    // Décision 7 — version minimale de l'app (en-tête X-App-Version). Vide :
+    // pas de contrôle. En dessous : 426, sauf envoi des opérations en attente
+    // et connexion (voir EnsureMinimumAppVersion).
+    'min_app_version' => (string) env('MOBILE_MIN_APP_VERSION', ''),
 ];
