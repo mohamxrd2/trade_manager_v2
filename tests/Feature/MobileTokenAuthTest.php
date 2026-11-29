@@ -846,3 +846,25 @@ test('langue par défaut : français sans Accept-Language, anglais si demandé, 
     'en' => ['en-US,en;q=0.9', 'Your session has expired. Please sign in again.'],
     'langue non prise en charge' => ['de-DE', 'Votre session a expiré. Reconnectez-vous.'],
 ]);
+
+/*
+| fix/bearer-malformed — un jeton Bearer mal formé est un jeton inconnu :
+| 401 TOKEN_EXPIRED, jamais 500. Sous PostgreSQL, un identifiant non-UUID
+| passé à `find()` (colonne uuid) levait « invalid input syntax for type uuid ».
+*/
+test('jeton Bearer mal formé → 401 TOKEN_EXPIRED, jamais 500', function (string $bearer) {
+    $this->withToken($bearer)->getJson('/api/user')
+        ->assertStatus(401)
+        ->assertJsonPath('success', false)
+        ->assertJsonPath('code', 'TOKEN_EXPIRED');
+})->with([
+    'identifiant numérique' => ['0|'.str_repeat('a', 40)],
+    'identifiant non-UUID' => ['pas-un-uuid|'.str_repeat('b', 40)],
+    'identifiant vide' => ['|'.str_repeat('c', 40)],
+    'secret vide' => [Str::uuid()->toString().'|'],
+    'plusieurs barres' => ['1|2|3'],
+    'UUID inconnu' => [Str::uuid()->toString().'|'.str_repeat('d', 40)],
+    'texte aléatoire' => [Str::random(80)],
+    'caractères spéciaux' => ["é'\";--|%00<script>"],
+    'très long' => [str_repeat('x', 5000).'|'.str_repeat('y', 5000)],
+]);
