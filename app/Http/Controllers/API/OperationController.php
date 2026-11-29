@@ -158,8 +158,10 @@ class OperationController extends Controller
                 'note' => 'nullable|string|max:2000',
                 'amount_received' => 'nullable|numeric|min:0',
                 'lines' => 'required|array|min:1|max:100',
-                'lines.*.article_id' => $type === 'sale' ? 'required|string|exists:articles,id' : 'prohibited',
-                'lines.*.variation_id' => 'nullable|string|exists:variations,id',
+                // Hors ligne, l'article ou la variation ont pu être supprimés depuis
+                // la vente : la ligne est gardée en instantané (OperationService).
+                'lines.*.article_id' => $type !== 'sale' ? 'prohibited' : ($request->boolean('offline') ? 'required|uuid' : 'required|string|exists:articles,id'),
+                'lines.*.variation_id' => $request->boolean('offline') ? 'nullable|uuid' : 'nullable|string|exists:variations,id',
                 'lines.*.quantity' => $type === 'sale' ? 'required|integer|min:1' : 'prohibited',
                 'lines.*.unit_price' => $type === 'sale' ? 'required|numeric|min:0' : 'prohibited',
                 'lines.*.amount' => $type === 'sale' ? 'prohibited' : 'required|numeric|gt:0',

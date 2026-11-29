@@ -40,6 +40,10 @@ class Transaction extends Model
         // quantité qui manquait en stock.
         'catalog_price',
         'stock_shortfall',
+        // Article / variation supprimés entre-temps : identifiant d'origine
+        // (article_id / variable_id restent NULL, pas de mouvement de stock).
+        'original_article_id',
+        'original_variation_id',
     ];
 
     /**

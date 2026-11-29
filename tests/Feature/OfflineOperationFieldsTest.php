@@ -38,6 +38,7 @@ const OFFLINE_D1_MIGRATIONS = [
     '2026_11_29_100100_add_offline_fields_to_transactions_table.php',
     '2026_11_29_100200_add_idempotency_key_to_clients_table.php',
     '2026_11_29_100300_add_audience_to_notifications_table.php',
+    '2026_11_29_100400_add_original_item_ids_to_transactions_table.php',
 ];
 
 function offlineD1Migrations(): array
@@ -566,6 +567,115 @@ test('alerte de stock négatif : visible par le propriétaire et les managers, p
 });
 
 /*
+| E bis. Article ou variation supprimés avant la synchro : la vente n'est jamais perdue
+*/
+test('article supprimé entre-temps : ligne gardée (nom et prix du téléphone), sans stock, vente « à valider » (article_deleted)', function () {
+    $owner = offlineOwner();
+    $kept = offlineSimpleArticle($owner, 10, price: 5000);
+    $gone = offlineSimpleArticle($owner, 10, price: 3000);
+    $goneId = $gone->id;
+    $gone->delete();
+
+    $response = postOffline($this, $owner, offlineSale([
+        'amount_received' => 20000,
+        'lines' => [
+            ['article_id' => $kept->id, 'quantity' => 1, 'unit_price' => 5000],
+            ['article_id' => $goneId, 'name' => 'Bougie parfumée', 'quantity' => 2, 'unit_price' => 3500],
+        ],
+    ]))->assertStatus(201);
+
+    expect($response->json('data.review_status'))->toBe('pending');
+    expect($response->json('data.review_reason'))->toBe('article_deleted');
+    expect((float) $response->json('data.total_amount'))->toBe(12000.0);
+    expect((float) $response->json('data.change_given'))->toBe(8000.0);
+
+    $snapshot = Transaction::whereNull('article_id')->sole();
+    expect($snapshot->name)->toBe('Bougie parfumée');
+    expect($snapshot->quantity)->toBe(2);
+    expect((float) $snapshot->sale_price)->toBe(3500.0);
+    expect((float) $snapshot->amount)->toBe(7000.0);
+    expect($snapshot->variable_id)->toBeNull();
+    expect($snapshot->original_article_id)->toBe($goneId);
+    expect($snapshot->catalog_price)->toBeNull();
+    expect($snapshot->stock_shortfall)->toBeNull();
+
+    // L'autre ligne suit le cas normal (stock décompté).
+    expect($kept->fresh()->remaining_quantity)->toBe(9);
+    expect($response->json('data.stock_conflict'))->toBeFalse();
+    expect($response->json('data.price_mismatch'))->toBeFalse();
+});
+
+test('article supprimé sans nom envoyé : « Article supprimé » ; raisons cumulées avec une date ancienne', function () {
+    $owner = offlineOwner();
+    $gone = offlineSimpleArticle($owner, 10);
+    $goneId = $gone->id;
+    $gone->delete();
+
+    $response = postOffline($this, $owner, offlineSale([
+        'occurred_at' => '2026-11-20T09:00:00Z',
+        'lines' => [['article_id' => $goneId, 'quantity' => 1, 'unit_price' => 2500]],
+    ]))->assertStatus(201);
+
+    expect($response->json('data.review_reason'))->toBe('too_old,article_deleted');
+    expect($response->json('data.transactions.0.name'))->toBe('Article supprimé');
+    expect((float) $response->json('data.total_amount'))->toBe(2500.0);
+});
+
+test('variation supprimée définitivement entre-temps : ligne gardée, stock de l’article inchangé, « à valider » (variation_deleted)', function () {
+    $owner = offlineOwner();
+    $article = Article::create(['user_id' => $owner->id, 'name' => 'Robe', 'sale_price' => 0, 'quantity' => 0, 'type' => 'variable']);
+    $kept = Variation::create(['article_id' => $article->id, 'name' => 'M', 'quantity' => 5, 'price' => 12000]);
+    $gone = Variation::create(['article_id' => $article->id, 'name' => 'XXL', 'quantity' => 3, 'price' => 14000]);
+    $goneId = $gone->id;
+    $gone->forceDelete();
+    ArticleStockService::syncVariableTotals($article);
+    $before = $article->fresh()->remaining_quantity;
+
+    $response = postOffline($this, $owner, offlineSale([
+        'lines' => [['article_id' => $article->id, 'variation_id' => $goneId, 'name' => 'Robe · XXL', 'quantity' => 1, 'unit_price' => 14000]],
+    ]))->assertStatus(201);
+
+    expect($response->json('data.review_reason'))->toBe('variation_deleted');
+    $line = Transaction::sole();
+    expect($line->article_id)->toBeNull();
+    expect($line->variable_id)->toBeNull();
+    expect($line->original_article_id)->toBe($article->id);
+    expect($line->original_variation_id)->toBe($goneId);
+    expect($line->name)->toBe('Robe · XXL');
+    expect($article->fresh()->remaining_quantity)->toBe($before);
+    expect($kept->fresh()->remaining_quantity)->toBe(5);
+});
+
+test('article d’un autre compte envoyé hors ligne : jamais lié ni décompté (traité comme supprimé, « à valider »)', function () {
+    $ownerA = offlineOwner();
+    $ownerB = offlineOwner();
+    $foreign = offlineSimpleArticle($ownerB, 10);
+
+    postOffline($this, $ownerA, offlineSale([
+        'lines' => [['article_id' => $foreign->id, 'name' => 'Inconnu', 'quantity' => 1, 'unit_price' => 1000]],
+    ]))->assertStatus(201)->assertJsonPath('data.review_reason', 'article_deleted');
+
+    expect(Transaction::sole()->article_id)->toBeNull();
+    expect($foreign->fresh()->remaining_quantity)->toBe(10);
+});
+
+test('web (en ligne) : un article supprimé reste refusé (422), comme avant', function () {
+    $owner = offlineOwner();
+    $gone = offlineSimpleArticle($owner, 10);
+    $goneId = $gone->id;
+    $gone->delete();
+
+    $this->actingAs($owner)->withHeaders(['Idempotency-Key' => (string) Str::uuid()])
+        ->postJson('/api/operations', [
+            'type' => 'sale',
+            'payment_method' => 'wave',
+            'lines' => [['article_id' => $goneId, 'quantity' => 1, 'unit_price' => 1000]],
+        ])->assertStatus(422);
+
+    expect(Operation::count())->toBe(0);
+});
+
+/*
 | F. Le web ne change pas
 */
 test('web (sans champs du téléphone) : stock insuffisant toujours refusé (422, même format), aucune colonne hors ligne écrite', function () {
@@ -654,6 +764,7 @@ test('les migrations D1 se défont et se rejouent proprement', function () {
     expect(Schema::hasColumn('transactions', 'catalog_price'))->toBeFalse();
     expect(Schema::hasColumn('clients', 'idempotency_key'))->toBeFalse();
     expect(Schema::hasColumn('notifications', 'audience'))->toBeFalse();
+    expect(Schema::hasColumn('transactions', 'original_article_id'))->toBeFalse();
 
     foreach ($migrations as $migration) {
         $migration->up();

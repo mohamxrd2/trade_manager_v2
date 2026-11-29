@@ -50,6 +50,9 @@ class Operation extends Model
     /** Raisons du statut « à valider ». */
     public const REVIEW_REASON_TOO_OLD = 'too_old';         // plus de 7 jours avant sa réception
     public const REVIEW_REASON_FUTURE_DATE = 'future_date'; // horloge du téléphone en avance
+    public const REVIEW_REASON_ARTICLE_DELETED = 'article_deleted';     // article supprimé avant la synchro
+    public const REVIEW_REASON_VARIATION_DELETED = 'variation_deleted'; // variation supprimée avant la synchro
+    // Plusieurs raisons : séparées par une virgule dans review_reason (ex. « too_old,article_deleted »).
 
     protected $casts = [
         'total_amount' => 'decimal:2',

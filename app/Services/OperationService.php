@@ -77,8 +77,9 @@ class OperationService
 
         $offline = !empty($data['offline']);
         $offlineAttributes = [];
+        $reviewReasons = [];
         if ($offline) {
-            [$occurredAt, $offlineAttributes] = self::boundOfflineDate($occurredAt);
+            [$occurredAt, $offlineAttributes, $reviewReasons] = self::boundOfflineDate($occurredAt);
             $offlineAttributes['offline_code'] = $data['offline_code'] ?? null;
         }
 
@@ -101,6 +102,16 @@ class OperationService
         if ($offline && $type === 'sale') {
             $offlineAttributes['stock_conflict'] = $shortfalls !== [];
             $offlineAttributes['price_mismatch'] = collect($normalizedLines)->contains(fn ($l) => $l['price_differs']);
+            foreach ($normalizedLines as $line) {
+                if ($line['snapshot_reason'] !== null) {
+                    $reviewReasons[] = $line['snapshot_reason'];
+                }
+            }
+        }
+
+        if ($reviewReasons !== []) {
+            $offlineAttributes['review_status'] = Operation::REVIEW_PENDING;
+            $offlineAttributes['review_reason'] = implode(',', array_values(array_unique($reviewReasons)));
         }
 
         $totalAmount = round(array_sum(array_column($normalizedLines, 'amount')), 2);
@@ -146,7 +157,12 @@ class OperationService
             // Colonnes hors ligne écrites seulement pour une vente hors ligne :
             // une ligne créée par le web reste exactement la même qu'avant.
             $offlineLine = $offline && $type === 'sale'
-                ? ['catalog_price' => $line['catalog_price'], 'stock_shortfall' => $shortfalls[$line['index']]['missing'] ?? null]
+                ? [
+                    'catalog_price' => $line['catalog_price'],
+                    'stock_shortfall' => $shortfalls[$line['index']]['missing'] ?? null,
+                    'original_article_id' => $line['original_article_id'],
+                    'original_variation_id' => $line['original_variation_id'],
+                ]
                 : [];
 
             $transaction = Transaction::create([
@@ -266,28 +282,21 @@ class OperationService
      * - plus de 7 jours avant : date gardée, opération « à valider ».
      * Jamais rejetée (décision 4).
      *
-     * @return array{0: Carbon, 1: array<string, mixed>}
+     * @return array{0: Carbon, 1: array<string, mixed>, 2: list<string>} date retenue, attributs, raisons « à valider »
      */
     private static function boundOfflineDate(Carbon $occurredAt): array
     {
         $receivedAt = Carbon::now(OperationCodeGenerator::TIMEZONE);
 
         if ($occurredAt->greaterThan($receivedAt->copy()->addMinutes(self::FUTURE_TOLERANCE_MINUTES))) {
-            return [$receivedAt, [
-                'client_occurred_at' => $occurredAt,
-                'review_status' => Operation::REVIEW_PENDING,
-                'review_reason' => Operation::REVIEW_REASON_FUTURE_DATE,
-            ]];
+            return [$receivedAt, ['client_occurred_at' => $occurredAt], [Operation::REVIEW_REASON_FUTURE_DATE]];
         }
 
         if ($occurredAt->lessThan($receivedAt->copy()->subDays(self::MAX_OFFLINE_DAYS))) {
-            return [$occurredAt, [
-                'review_status' => Operation::REVIEW_PENDING,
-                'review_reason' => Operation::REVIEW_REASON_TOO_OLD,
-            ]];
+            return [$occurredAt, [], [Operation::REVIEW_REASON_TOO_OLD]];
         }
 
-        return [$occurredAt, []];
+        return [$occurredAt, [], []];
     }
 
     /**
@@ -361,6 +370,11 @@ class OperationService
             }
 
             $article = $articles->get($articleId);
+            if (!$article && $offline) {
+                // Vente encaissée hors ligne, article supprimé depuis : jamais perdue.
+                $groups['snapshot|' . $i] = self::snapshotLine($line, $i, $quantity, $unitPrice, Operation::REVIEW_REASON_ARTICLE_DELETED, $articleId, $variationId);
+                continue;
+            }
             if (!$article) {
                 throw new BasketValidationException(sprintf("Article introuvable ou n'appartenant pas à ce compte (ligne %d).", $i + 1));
             }
@@ -375,6 +389,12 @@ class OperationService
                     throw new BasketValidationException(sprintf('Variation obligatoire pour l\'article variable "%s" (ligne %d).', $article->name, $i + 1));
                 }
                 $variation = $variations->get($variationId);
+                if (!$variation && $offline) {
+                    // Variation supprimée définitivement depuis la vente (une variation
+                    // archivée, elle, existe encore et reste vendue normalement).
+                    $groups['snapshot|' . $i] = self::snapshotLine($line, $i, $quantity, $unitPrice, Operation::REVIEW_REASON_VARIATION_DELETED, $articleId, $variationId);
+                    continue;
+                }
                 if (!$variation || $variation->article_id !== $article->id) {
                     throw new BasketValidationException(sprintf('Variation introuvable ou n\'appartenant pas à "%s" (ligne %d).', $article->name, $i + 1));
                 }
@@ -423,6 +443,9 @@ class OperationService
                     'idempotency_key' => $line['idempotency_key'] ?? null,
                     'catalog_price' => $catalogPrice,
                     'price_differs' => $priceDiffers,
+                    'snapshot_reason' => null,
+                    'original_article_id' => null,
+                    'original_variation_id' => null,
                 ];
             }
         }
@@ -436,6 +459,38 @@ class OperationService
         unset($group);
 
         return array_values($groups);
+    }
+
+    /**
+     * Ligne « instantané » d'une vente hors ligne dont l'article ou la variation
+     * ont été supprimés avant la synchro : nom et prix envoyés par le téléphone,
+     * article_id et variation_id NULL (aucun mouvement de stock), identifiants
+     * d'origine gardés à part. Jamais fusionnée avec une autre ligne.
+     */
+    private static function snapshotLine(array $line, int $i, int $quantity, float $unitPrice, string $reason, ?string $articleId, ?string $variationId): array
+    {
+        if ($quantity < 1) {
+            throw new BasketValidationException(sprintf('Quantité invalide (ligne %d).', $i + 1));
+        }
+
+        $name = trim((string) ($line['name'] ?? ''));
+
+        return [
+            'index' => $i,
+            'article_id' => null,
+            'variation_id' => null,
+            'quantity' => $quantity,
+            'amount' => round($quantity * $unitPrice, 2),
+            'name' => $name !== '' ? $name : 'Article supprimé',
+            'unit_price' => $unitPrice,
+            'merged_count' => 1,
+            'idempotency_key' => null,
+            'catalog_price' => null,
+            'price_differs' => false,
+            'snapshot_reason' => $reason,
+            'original_article_id' => $articleId,
+            'original_variation_id' => $variationId,
+        ];
     }
 
     /**
