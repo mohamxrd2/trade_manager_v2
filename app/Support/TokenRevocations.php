@@ -5,6 +5,7 @@ namespace App\Support;
 use App\Models\PersonalAccessToken;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str;
 
 /**
  * Jetons de l'app mobile supprimés AUTREMENT que par l'appareil lui-même
@@ -63,7 +64,9 @@ class TokenRevocations
         // Format Sanctum : « <id>|<secret> ».
         $id = str_contains($bearer, '|') ? explode('|', $bearer, 2)[0] : null;
 
-        if ($id !== null && DB::table('revoked_access_tokens')->where('id', $id)->exists()) {
+        // Identifiant non-UUID : jeton mal formé, jamais révoqué (et la colonne
+        // uuid de PostgreSQL refuserait la requête).
+        if ($id !== null && Str::isUuid($id) && DB::table('revoked_access_tokens')->where('id', $id)->exists()) {
             return 'TOKEN_REVOKED';
         }
 
