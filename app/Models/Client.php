@@ -29,6 +29,8 @@ class Client extends Model
         'billing_address',
         'shipping_address',
         'notes',
+        // Création depuis le téléphone (étape D1) : même envoi rejoué → même client.
+        'idempotency_key',
     ];
 
     /**

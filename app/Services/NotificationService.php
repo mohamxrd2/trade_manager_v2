@@ -11,6 +11,33 @@ use App\Models\Variation;
 class NotificationService
 {
     /**
+     * Vente reçue hors ligne alors que le stock ne suffisait plus (décision 1,
+     * option C) : la vente est acceptée et le stock passe en négatif. Une alerte
+     * par article concerné, pour le propriétaire et les managers seulement
+     * (audience « managers »), sans tenir compte de la préférence « stock
+     * faible » : c'est une anomalie à régulariser, pas un seuil.
+     *
+     * @param  array<int, array{name: string, available: int, requested: int, missing: int, article_id: ?string}>  $shortfalls
+     */
+    public static function notifyStockConflict(\App\Models\Operation $operation, array $shortfalls): void
+    {
+        foreach ($shortfalls as $line) {
+            $after = $line['available'] - $line['requested'];
+            Notification::create([
+                'user_id' => $operation->user_id,
+                'type' => 'error',
+                'title' => 'Stock négatif',
+                'message' => "Vente {$operation->code} reçue après une période hors ligne : « {$line['name']} » — "
+                    . "{$line['requested']} vendu(s) pour {$line['available']} en stock. Stock actuel : {$after}. À régulariser.",
+                'read' => false,
+                'article_id' => $line['article_id'],
+                'action_url' => $line['article_id'] ? "/products/{$line['article_id']}" : null,
+                'audience' => Notification::AUDIENCE_MANAGERS,
+            ]);
+        }
+    }
+
+    /**
      * Vérifie si un article est passé en stock faible et crée une notification si nécessaire
      */
     public static function checkLowStock(Article $article): void

@@ -13,6 +13,23 @@ use Illuminate\Support\Facades\Validator;
 class NotificationController extends Controller
 {
     /**
+     * Notifications du compte que l'utilisateur connecté peut voir. Celles
+     * réservées au propriétaire et aux managers (audience « managers » : stock
+     * négatif après une synchro hors ligne) sont masquées pour les autres
+     * rôles ; toutes les autres (audience NULL) restent visibles par tous,
+     * comme avant.
+     */
+    private function visibleNotifications(): \Illuminate\Database\Eloquent\Builder
+    {
+        $user = Auth::user();
+        $seesManagerNotifications = $user && ($user->isOwner() || $user->role === 'manager');
+
+        return Notification::query()
+            ->where('user_id', CurrentAccount::id())
+            ->when(!$seesManagerNotifications, fn ($q) => $q->whereNull('audience'));
+    }
+
+    /**
      * Display a listing of notifications for the authenticated user.
      */
     public function index(Request $request): JsonResponse
@@ -31,7 +48,7 @@ class NotificationController extends Controller
             $page = $request->get('page', 1);
             $unreadOnly = $request->boolean('unread_only', false);
 
-            $query = Notification::where('user_id', CurrentAccount::id())
+            $query = $this->visibleNotifications()
                 ->with('article:id,name,type')
                 ->orderBy('created_at', 'desc');
 
@@ -52,7 +69,7 @@ class NotificationController extends Controller
                         'total' => $notifications->total(),
                         'last_page' => $notifications->lastPage(),
                     ],
-                    'unread_count' => Notification::where('user_id', CurrentAccount::id())
+                    'unread_count' => $this->visibleNotifications()
                         ->where('read', false)
                         ->count(),
                 ]
@@ -82,8 +99,8 @@ class NotificationController extends Controller
                 ], 401);
             }
 
-            $notification = Notification::where('id', $id)
-                ->where('user_id', CurrentAccount::id())
+            $notification = $this->visibleNotifications()
+                ->where('id', $id)
                 ->first();
 
             if (!$notification) {
@@ -125,7 +142,7 @@ class NotificationController extends Controller
                 ], 401);
             }
 
-            $count = Notification::where('user_id', CurrentAccount::id())
+            $count = $this->visibleNotifications()
                 ->where('read', false)
                 ->update(['read' => true]);
 
@@ -159,8 +176,8 @@ class NotificationController extends Controller
                 ], 401);
             }
 
-            $notification = Notification::where('id', $id)
-                ->where('user_id', CurrentAccount::id())
+            $notification = $this->visibleNotifications()
+                ->where('id', $id)
                 ->first();
 
             if (!$notification) {
@@ -201,7 +218,7 @@ class NotificationController extends Controller
                 ], 401);
             }
 
-            $count = Notification::where('user_id', CurrentAccount::id())
+            $count = $this->visibleNotifications()
                 ->where('read', false)
                 ->count();
 

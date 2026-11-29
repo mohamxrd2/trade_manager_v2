@@ -45,6 +45,45 @@ class OperationController extends Controller
             ->first();
     }
 
+    /** Code provisoire d'un ticket hors ligne : « H-<appareil>-0007 » (décision 2). */
+    public const OFFLINE_CODE_PATTERN = '/^H-[A-Z0-9]{1,16}-\d{1,8}$/i';
+
+    private function findByOfflineCode(?string $offlineCode): ?Operation
+    {
+        if ($offlineCode === null) {
+            return null;
+        }
+
+        return Operation::withTrashed()
+            ->where('user_id', CurrentAccount::id())
+            ->where('offline_code', $offlineCode)
+            ->first();
+    }
+
+    private function isUniqueViolationOn(\Illuminate\Database\QueryException $e, string $needle): bool
+    {
+        return in_array((string) $e->getCode(), ['23505', '23000'], true)
+            && str_contains($e->getMessage(), $needle);
+    }
+
+    private function alreadyReceived(Operation $operation): JsonResponse
+    {
+        return response()->json([
+            'success' => true,
+            'message' => 'Opération déjà enregistrée',
+            'data' => $this->loadOperationForResponse($operation),
+        ], 200);
+    }
+
+    private function idConflict(): JsonResponse
+    {
+        return response()->json([
+            'success' => false,
+            'code' => 'OPERATION_ID_CONFLICT',
+            'message' => 'Cet identifiant est déjà utilisé par une autre opération',
+        ], 409);
+    }
+
     private function isIdempotencyKeyConflict(\Illuminate\Database\QueryException $e, ?string $idempotencyKey): bool
     {
         if ($idempotencyKey === null) {
@@ -128,6 +167,15 @@ class OperationController extends Controller
                 'lines.*.funding_source' => $type === 'apport' ? 'required|in:apport_personnel,collaborateur,pret,autre' : 'prohibited',
                 'lines.*.collaborator_id' => 'nullable|string|exists:collaborators,id,user_id,' . CurrentAccount::id(),
                 'lines.*.note' => 'nullable|string|max:2000',
+                // Téléphone (étape D1) — jamais envoyés par le web.
+                'id' => 'nullable|uuid',
+                'offline' => 'nullable|boolean',
+                'offline_code' => [
+                    $type === 'sale' && $request->boolean('offline') ? 'required' : 'nullable',
+                    'string',
+                    'max:40',
+                    'regex:' . self::OFFLINE_CODE_PATTERN,
+                ],
             ]);
 
             if ($validator->fails()) {
@@ -169,11 +217,22 @@ class OperationController extends Controller
 
             $existing = $this->findByIdempotencyKey($idempotencyKey);
             if ($existing) {
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Opération déjà enregistrée',
-                    'data' => $this->loadOperationForResponse($existing),
-                ], 200);
+                return $this->alreadyReceived($existing);
+            }
+
+            $offline = $request->boolean('offline');
+            $offlineCode = $request->input('offline_code');
+            $operationId = $request->input('id');
+
+            // Même ticket hors ligne renvoyé sous une autre clé : c'est la même vente.
+            if ($existing = $this->findByOfflineCode($offlineCode)) {
+                return $this->alreadyReceived($existing);
+            }
+
+            // Identifiant choisi par le téléphone déjà pris (ce compte ou un autre) :
+            // jamais d'écrasement, jamais de fuite de l'opération d'un autre compte.
+            if ($operationId !== null && Operation::withTrashed()->whereKey($operationId)->exists()) {
+                return $this->idConflict();
             }
 
             $lines = array_map(function ($line) use ($type) {
@@ -191,7 +250,7 @@ class OperationController extends Controller
             }, $request->input('lines'));
 
             try {
-                $operation = DB::transaction(function () use ($request, $type, $lines, $idempotencyKey) {
+                $operation = DB::transaction(function () use ($request, $type, $lines, $idempotencyKey, $offline, $offlineCode, $operationId) {
                     return OperationService::create([
                         'user_id' => CurrentAccount::id(),
                         'created_by_user_id' => CurrentAccount::actorId(),
@@ -202,6 +261,9 @@ class OperationController extends Controller
                         'note' => $request->input('note'),
                         'amount_received' => $request->input('amount_received'),
                         'idempotency_key' => $idempotencyKey,
+                        'id' => $operationId,
+                        'offline' => $offline,
+                        'offline_code' => $offlineCode,
                         'lines' => $lines,
                     ]);
                 });
@@ -212,20 +274,21 @@ class OperationController extends Controller
                     'data' => $this->loadOperationForResponse($operation),
                 ], 201);
             } catch (\Illuminate\Database\QueryException $e) {
-                if (!$this->isIdempotencyKeyConflict($e, $idempotencyKey)) {
-                    throw $e;
+                // Deux envois simultanés de la même opération : l'un gagne, l'autre
+                // renvoie le résultat du premier.
+                $this->rollbackAnyOpenTransaction();
+
+                if ($this->isIdempotencyKeyConflict($e, $idempotencyKey) && ($existing = $this->findByIdempotencyKey($idempotencyKey))) {
+                    return $this->alreadyReceived($existing);
+                }
+                if ($this->isUniqueViolationOn($e, 'offline_code') && ($existing = $this->findByOfflineCode($offlineCode))) {
+                    return $this->alreadyReceived($existing);
+                }
+                if ($operationId !== null && Operation::withTrashed()->whereKey($operationId)->exists()) {
+                    return $this->idConflict();
                 }
 
-                $existing = $this->findByIdempotencyKey($idempotencyKey);
-                if (!$existing) {
-                    throw $e;
-                }
-
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Opération déjà enregistrée',
-                    'data' => $this->loadOperationForResponse($existing),
-                ], 200);
+                throw $e;
             }
         } catch (BasketStockException $e) {
             return response()->json([
@@ -426,6 +489,20 @@ class OperationController extends Controller
      */
     private function applyOperationSearch($query, string $q, string $timezone): ?string
     {
+        // Code provisoire d'un ticket hors ligne (« H-<appareil>-0007 ») : la
+        // vente reste retrouvable après la synchro (décision 2). Cumulé à la
+        // recherche texte habituelle, qui garde exactement ses résultats.
+        if (preg_match(self::OFFLINE_CODE_PATTERN, trim($q))) {
+            $offlineCode = strtoupper(trim($q));
+            $query->where(function ($outer) use ($offlineCode, $q, $timezone) {
+                $outer->whereRaw('upper(offline_code) = ?', [$offlineCode])
+                    ->orWhere(function ($textGroup) use ($q, $timezone) {
+                        $this->applyOperationTextSearch($textGroup, $q, $timezone);
+                    });
+            });
+            return null;
+        }
+
         $exactCode = TransactionSearchParser::parseOperationCode($q);
         if ($exactCode !== null) {
             $query->whereRaw("upper(replace(code, '-', '')) = ?", [$exactCode]);

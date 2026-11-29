@@ -10,6 +10,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 
 /**
  * Controller pour la gestion des clients.
@@ -93,6 +94,8 @@ class ClientController extends Controller
                 'billing_address' => 'nullable|string|max:1000',
                 'shipping_address' => 'nullable|string|max:1000',
                 'notes' => 'nullable|string|max:2000',
+                // Téléphone (étape D1) — jamais envoyé par le web.
+                'id' => 'nullable|uuid',
             ], [
                 'name.required' => 'Le nom du client est obligatoire',
                 'name.max' => 'Le nom ne peut pas dépasser 255 caractères',
@@ -108,7 +111,39 @@ class ClientController extends Controller
                 ], 422);
             }
 
-            $client = Client::create([
+            // Création depuis le téléphone (étape D1) : clé d'idempotence facultative
+            // (le web n'en envoie pas) — le même envoi rejoué rend le même client.
+            $idempotencyKey = $request->header('Idempotency-Key');
+            if ($idempotencyKey !== null && !Str::isUuid($idempotencyKey)) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'En-tête Idempotency-Key invalide (UUID attendu)',
+                ], 422);
+            }
+
+            $findReplay = fn () => $idempotencyKey === null ? null : Client::where('user_id', CurrentAccount::id())
+                ->where('idempotency_key', $idempotencyKey)
+                ->first();
+            $alreadyReceived = fn (Client $existing) => response()->json([
+                'success' => true,
+                'message' => 'Client déjà enregistré',
+                'data' => $existing,
+            ], 200);
+            $clientId = $request->input('id');
+            $idConflict = fn () => response()->json([
+                'success' => false,
+                'code' => 'CLIENT_ID_CONFLICT',
+                'message' => 'Cet identifiant est déjà utilisé par un autre client',
+            ], 409);
+
+            if ($existing = $findReplay()) {
+                return $alreadyReceived($existing);
+            }
+            if ($clientId !== null && Client::whereKey($clientId)->exists()) {
+                return $idConflict();
+            }
+
+            $client = new Client([
                 'user_id' => CurrentAccount::id(),
                 'name' => $request->name,
                 'email' => $request->email,
@@ -118,6 +153,25 @@ class ClientController extends Controller
                 'shipping_address' => $request->shipping_address,
                 'notes' => $request->notes,
             ]);
+            if ($idempotencyKey !== null) {
+                $client->idempotency_key = $idempotencyKey;
+            }
+            if ($clientId !== null) {
+                $client->id = $clientId;
+            }
+
+            try {
+                $client->save();
+            } catch (\Illuminate\Database\QueryException $e) {
+                // Deux envois simultanés : l'un gagne, l'autre rend son résultat.
+                if ($existing = $findReplay()) {
+                    return $alreadyReceived($existing);
+                }
+                if ($clientId !== null && Client::whereKey($clientId)->exists()) {
+                    return $idConflict();
+                }
+                throw $e;
+            }
 
             return response()->json([
                 'success' => true,

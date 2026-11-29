@@ -36,6 +36,10 @@ class Transaction extends Model
         'note',
         'payment_method',
         'operation_id',
+        // Vente reçue hors ligne (étape D1) : prix catalogue à la synchro et
+        // quantité qui manquait en stock.
+        'catalog_price',
+        'stock_shortfall',
     ];
 
     /**
@@ -47,6 +51,8 @@ class Transaction extends Model
         'amount' => 'decimal:2',
         'sale_price' => 'decimal:2',
         'quantity' => 'integer',
+        'catalog_price' => 'decimal:2',
+        'stock_shortfall' => 'integer',
     ];
 
     /**

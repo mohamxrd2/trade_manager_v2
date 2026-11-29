@@ -25,6 +25,12 @@ use Illuminate\Support\Carbon;
  */
 class OperationService
 {
+    /** Hors ligne : tolérance sur une date « dans le futur » (horloge du téléphone en avance). */
+    public const FUTURE_TOLERANCE_MINUTES = 5;
+
+    /** Hors ligne : au-delà, l'opération est « à valider » (décision 4), jamais rejetée. */
+    public const MAX_OFFLINE_DAYS = 7;
+
     /**
      * @param array{
      *   user_id: string,
@@ -37,8 +43,17 @@ class OperationService
      *   note?: ?string,
      *   amount_received?: mixed,
      *   idempotency_key?: ?string,
+     *   id?: ?string,
+     *   offline?: bool,
+     *   offline_code?: ?string,
      *   lines: array<int, array<string, mixed>>,
      * } $data
+     *
+     * `id` : identifiant UUID choisi par le téléphone (sinon généré).
+     * `offline` : opération enregistrée hors ligne puis synchronisée (étape D1) —
+     * date bornée (« à valider » au-delà de 7 jours ou dans le futur), prix du
+     * téléphone gardé avec l'écart catalogue signalé, stock insuffisant accepté
+     * (option C) et signalé. Sans `offline`, comportement inchangé (web).
      *
      * @throws BasketValidationException|BasketStockException
      */
@@ -60,17 +75,32 @@ class OperationService
             ? self::parseOccurredAt($data['occurred_at'])
             : Carbon::now(OperationCodeGenerator::TIMEZONE);
 
+        $offline = !empty($data['offline']);
+        $offlineAttributes = [];
+        if ($offline) {
+            [$occurredAt, $offlineAttributes] = self::boundOfflineDate($occurredAt);
+            $offlineAttributes['offline_code'] = $data['offline_code'] ?? null;
+        }
+
         // payment_method obligatoire pour une vente : imposé par le VALIDATEUR
         // de POST /api/operations (le panier multi-articles), pas ici — le
         // service reste appelable par l'ancien POST /api/transactions, qui
         // n'a jamais exigé de moyen de paiement pour une vente simple et doit
         // continuer de fonctionner à l'identique.
         $normalizedLines = $type === 'sale'
-            ? self::normalizeSaleLines($lines, $userId)
+            ? self::normalizeSaleLines($lines, $userId, $offline)
             : self::normalizeFlatLines($lines);
 
+        $shortfalls = [];
         if ($type === 'sale') {
-            self::lockAndVerifyStock($normalizedLines);
+            // Hors ligne (option C) : la vente a déjà eu lieu — on verrouille
+            // et on mesure le manque, sans refuser.
+            $shortfalls = self::lockAndVerifyStock($normalizedLines, allowShortfall: $offline);
+        }
+
+        if ($offline && $type === 'sale') {
+            $offlineAttributes['stock_conflict'] = $shortfalls !== [];
+            $offlineAttributes['price_mismatch'] = collect($normalizedLines)->contains(fn ($l) => $l['price_differs']);
         }
 
         $totalAmount = round(array_sum(array_column($normalizedLines, 'amount')), 2);
@@ -82,7 +112,7 @@ class OperationService
             $totalAmount
         );
 
-        $operation = Operation::create([
+        $operation = new Operation([
             'user_id' => $userId,
             // Auteur réel (propriétaire ou membre) : par défaut l'utilisateur
             // connecté. Sans ce défaut, POST /api/transactions (vente,
@@ -100,13 +130,25 @@ class OperationService
             'note' => $data['note'] ?? null,
             'occurred_at' => $occurredAt,
             'idempotency_key' => $data['idempotency_key'] ?? null,
+            ...$offlineAttributes,
         ]);
+        if (!empty($data['id'])) {
+            // HasUuids ne génère un identifiant que s'il est vide.
+            $operation->id = $data['id'];
+        }
+        $operation->save();
 
         $createdTransactions = collect();
         $touchedArticleIds = [];
         $touchedVariationIds = [];
 
         foreach ($normalizedLines as $line) {
+            // Colonnes hors ligne écrites seulement pour une vente hors ligne :
+            // une ligne créée par le web reste exactement la même qu'avant.
+            $offlineLine = $offline && $type === 'sale'
+                ? ['catalog_price' => $line['catalog_price'], 'stock_shortfall' => $shortfalls[$line['index']]['missing'] ?? null]
+                : [];
+
             $transaction = Transaction::create([
                 'user_id' => $userId,
                 'operation_id' => $operation->id,
@@ -129,6 +171,7 @@ class OperationService
                 // le faire : la même clé sur plusieurs lignes violerait la
                 // contrainte unique (user_id, idempotency_key) dès la 2e.
                 'idempotency_key' => $line['idempotency_key'] ?? null,
+                ...$offlineLine,
             ]);
 
             $createdTransactions->push($transaction);
@@ -142,6 +185,10 @@ class OperationService
         }
 
         self::resyncStockAndNotify(array_keys($touchedArticleIds), array_keys($touchedVariationIds));
+
+        if ($shortfalls !== []) {
+            NotificationService::notifyStockConflict($operation, array_values($shortfalls));
+        }
 
         return $operation->setRelation('transactions', $createdTransactions);
     }
@@ -212,6 +259,38 @@ class OperationService
     }
 
     /**
+     * Date réelle d'une opération hors ligne, bornée à sa réception :
+     * - dans le futur (au-delà de quelques minutes) : horloge du téléphone en
+     *   avance — ramenée à la date de réception, la date reçue est gardée dans
+     *   client_occurred_at, opération « à valider » ;
+     * - plus de 7 jours avant : date gardée, opération « à valider ».
+     * Jamais rejetée (décision 4).
+     *
+     * @return array{0: Carbon, 1: array<string, mixed>}
+     */
+    private static function boundOfflineDate(Carbon $occurredAt): array
+    {
+        $receivedAt = Carbon::now(OperationCodeGenerator::TIMEZONE);
+
+        if ($occurredAt->greaterThan($receivedAt->copy()->addMinutes(self::FUTURE_TOLERANCE_MINUTES))) {
+            return [$receivedAt, [
+                'client_occurred_at' => $occurredAt,
+                'review_status' => Operation::REVIEW_PENDING,
+                'review_reason' => Operation::REVIEW_REASON_FUTURE_DATE,
+            ]];
+        }
+
+        if ($occurredAt->lessThan($receivedAt->copy()->subDays(self::MAX_OFFLINE_DAYS))) {
+            return [$occurredAt, [
+                'review_status' => Operation::REVIEW_PENDING,
+                'review_reason' => Operation::REVIEW_REASON_TOO_OLD,
+            ]];
+        }
+
+        return [$occurredAt, []];
+    }
+
+    /**
      * Lignes non liées au stock (dépense/apport/retrait) : pas de fusion, pas
      * de verrouillage — chaque ligne devient une Transaction telle quelle.
      */
@@ -256,15 +335,18 @@ class OperationService
      * seul le prix unitaire affiché sur la ligne fusionnée devient une
      * moyenne, jamais le total facturé.
      */
-    private static function normalizeSaleLines(array $lines, string $userId): array
+    private static function normalizeSaleLines(array $lines, string $userId, bool $offline = false): array
     {
         $articleIds = collect($lines)->pluck('article_id')->filter()->unique()->values();
         $articles = Article::where('user_id', $userId)->whereIn('id', $articleIds)->get()->keyBy('id');
 
         $variationIds = collect($lines)->pluck('variation_id')->filter()->unique()->values();
+        // Hors ligne, une variation archivée depuis reste vendable : la vente a
+        // déjà eu lieu (un article supprimé, lui, n'existe plus — refusé).
         $variations = $variationIds->isEmpty()
             ? collect()
-            : Variation::whereIn('id', $variationIds)->get()->keyBy('id');
+            : Variation::query()->when($offline, fn ($q) => $q->withTrashed())
+                ->whereIn('id', $variationIds)->get()->keyBy('id');
 
         $groups = [];
 
@@ -311,10 +393,18 @@ class OperationService
             // nom de ligne — sinon, nom par défaut du panier multi-articles.
             $name = $line['name'] ?? ($variation ? "{$article->name} · {$variation->name}" : $article->name);
 
+            // Prix catalogue au moment de la synchro (décision 5) : celui de la
+            // variation pour un article variable, sinon celui de l'article.
+            $catalogPrice = $variation
+                ? ($variation->price !== null ? round((float) $variation->price, 2) : null)
+                : round((float) $article->sale_price, 2);
+            $priceDiffers = $catalogPrice !== null && abs($unitPrice - $catalogPrice) >= 0.005;
+
             if (isset($groups[$key])) {
                 $groups[$key]['quantity'] += $quantity;
                 $groups[$key]['amount'] = round($groups[$key]['amount'] + $amount, 2);
                 $groups[$key]['merged_count']++;
+                $groups[$key]['price_differs'] = $groups[$key]['price_differs'] || $priceDiffers;
             } else {
                 $groups[$key] = [
                     'index' => $i,
@@ -331,6 +421,8 @@ class OperationService
                     'unit_price' => $unitPrice,
                     'merged_count' => 1,
                     'idempotency_key' => $line['idempotency_key'] ?? null,
+                    'catalog_price' => $catalogPrice,
+                    'price_differs' => $priceDiffers,
                 ];
             }
         }
@@ -356,9 +448,14 @@ class OperationService
      * cible couvre la quantité totale demandée (déjà sommée par
      * normalizeSaleLines() pour deux lignes sur la même variation).
      *
+     * Hors ligne ($allowShortfall) : ne refuse pas, renvoie le manque par
+     * ligne (indexé par `index`), avec `missing` = quantité demandée − stock.
+     *
+     * @return array<int, array{index: int, name: string, available: int, requested: int, missing: int, article_id: ?string}>
+     *
      * @throws BasketStockException
      */
-    private static function lockAndVerifyStock(array $normalizedLines): void
+    private static function lockAndVerifyStock(array $normalizedLines, bool $allowShortfall = false): array
     {
         $variationLines = array_values(array_filter($normalizedLines, fn ($l) => !empty($l['variation_id'])));
         $simpleLines = array_values(array_filter($normalizedLines, fn ($l) => empty($l['variation_id']) && !empty($l['article_id'])));
@@ -366,7 +463,7 @@ class OperationService
         $variationIds = collect($variationLines)->pluck('variation_id')->unique()->sort()->values();
         $lockedVariations = $variationIds->isEmpty()
             ? collect()
-            : Variation::whereIn('id', $variationIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
+            : Variation::withTrashed()->whereIn('id', $variationIds)->orderBy('id')->lockForUpdate()->get()->keyBy('id');
 
         $articleIds = collect($simpleLines)->pluck('article_id')->unique()->sort()->values();
         $lockedArticles = $articleIds->isEmpty()
@@ -381,11 +478,13 @@ class OperationService
             $available = (int) $variation->quantity - $sold;
 
             if ($line['quantity'] > $available) {
-                $errors[] = [
+                $errors[$line['index']] = [
                     'index' => $line['index'],
                     'name' => $line['name'],
                     'available' => $available,
                     'requested' => $line['quantity'],
+                    'missing' => $line['quantity'] - max(0, $available),
+                    'article_id' => $line['article_id'] ?? null,
                 ];
             }
         }
@@ -396,18 +495,26 @@ class OperationService
             $available = (int) $article->quantity - $sold;
 
             if ($line['quantity'] > $available) {
-                $errors[] = [
+                $errors[$line['index']] = [
                     'index' => $line['index'],
                     'name' => $line['name'],
                     'available' => $available,
                     'requested' => $line['quantity'],
+                    'missing' => $line['quantity'] - max(0, $available),
+                    'article_id' => $line['article_id'] ?? null,
                 ];
             }
         }
 
-        if (!empty($errors)) {
-            throw new BasketStockException($errors);
+        if (!empty($errors) && !$allowShortfall) {
+            // Format de la réponse 422 inchangé pour le web.
+            throw new BasketStockException(array_map(
+                fn ($e) => array_intersect_key($e, array_flip(['index', 'name', 'available', 'requested'])),
+                array_values($errors)
+            ));
         }
+
+        return $errors;
     }
 
     /**
