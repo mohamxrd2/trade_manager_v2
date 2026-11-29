@@ -24,7 +24,11 @@ class Notification extends Model
         'read',
         'article_id',
         'action_url',
+        // NULL : tous les membres du compte ; 'managers' : propriétaire et managers.
+        'audience',
     ];
+
+    public const AUDIENCE_MANAGERS = 'managers';
 
     /**
      * The attributes that should be cast.

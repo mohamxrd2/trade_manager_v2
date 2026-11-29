@@ -32,13 +32,37 @@ class Operation extends Model
         'note',
         'occurred_at',
         'idempotency_key',
+        // Hors ligne (étape D1) — voir la migration 2026_11_29_100000.
+        'offline_code',
+        'client_occurred_at',
+        'review_status',
+        'review_reason',
+        'reviewed_at',
+        'reviewed_by_user_id',
+        'review_note',
+        'price_mismatch',
+        'stock_conflict',
     ];
+
+    /** Statut « à valider » par le propriétaire (décision 4). */
+    public const REVIEW_PENDING = 'pending';
+
+    /** Raisons du statut « à valider ». */
+    public const REVIEW_REASON_TOO_OLD = 'too_old';         // plus de 7 jours avant sa réception
+    public const REVIEW_REASON_FUTURE_DATE = 'future_date'; // horloge du téléphone en avance
+    public const REVIEW_REASON_ARTICLE_DELETED = 'article_deleted';     // article supprimé avant la synchro
+    public const REVIEW_REASON_VARIATION_DELETED = 'variation_deleted'; // variation supprimée avant la synchro
+    // Plusieurs raisons : séparées par une virgule dans review_reason (ex. « too_old,article_deleted »).
 
     protected $casts = [
         'total_amount' => 'decimal:2',
         'amount_received' => 'decimal:2',
         'change_given' => 'decimal:2',
         'occurred_at' => 'datetime',
+        'client_occurred_at' => 'datetime',
+        'reviewed_at' => 'datetime',
+        'price_mismatch' => 'boolean',
+        'stock_conflict' => 'boolean',
     ];
 
     /**
