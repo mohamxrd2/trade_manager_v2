@@ -94,6 +94,10 @@ class OperationController extends Controller
             'page' => 'nullable|integer|min:1',
             'per_page' => 'nullable|integer|min:1|max:100',
             'created_by' => 'nullable|string',
+            // Étape D5 : ventes reçues hors ligne « à valider », ou signalées
+            // (écart de prix, stock devenu négatif).
+            'review_status' => 'nullable|in:pending',
+            'flagged' => 'nullable|boolean',
         ]);
 
         if ($validator->fails()) {
@@ -131,6 +135,13 @@ class OperationController extends Controller
 
             if ($request->filled('type')) {
                 $query->where('type', $request->input('type'));
+            }
+
+            if ($request->filled('review_status')) {
+                $query->where('review_status', $request->input('review_status'));
+            }
+            if ($request->boolean('flagged')) {
+                $query->where(fn ($q) => $q->where('price_mismatch', true)->orWhere('stock_conflict', true));
             }
 
             $timezone = 'Africa/Abidjan';
@@ -448,6 +459,11 @@ class OperationController extends Controller
 
             $operation = DB::transaction(function () use ($operation) {
                 OperationService::restore($operation);
+
+                // Annulation d'une vente « à valider » défaite : elle redevient à valider.
+                if ($operation->review_status === Operation::REVIEW_CANCELLED) {
+                    $operation->forceFill(['review_status' => Operation::REVIEW_PENDING, 'reviewed_at' => null, 'reviewed_by_user_id' => null, 'review_note' => null])->save();
+                }
                 return $operation;
             });
 
@@ -475,5 +491,124 @@ class OperationController extends Controller
                 'error' => $e->getMessage(),
             ], 500);
         }
+    }
+
+    /**
+     * GET /api/operations/review-summary — étape D5 : nombre de ventes reçues
+     * hors ligne « à valider », avec écart de prix et avec stock devenu
+     * négatif, pour les bandeaux du web. Même visibilité que la liste.
+     */
+    public function reviewSummary(): JsonResponse
+    {
+        $canViewAll = Auth::user()->can(Permissions::SALES_VIEW_ALL);
+        if (!$canViewAll && Auth::user()->cannot(Permissions::SALES_VIEW_OWN)) {
+            return response()->json(['success' => false, 'message' => 'Non autorisé'], 403);
+        }
+
+        $base = fn () => Operation::where('user_id', CurrentAccount::id())
+            ->when(!$canViewAll, fn ($q) => $q->where('created_by_user_id', CurrentAccount::actorId()));
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'pending' => $base()->where('review_status', Operation::REVIEW_PENDING)->count(),
+                'price_mismatch' => $base()->where('price_mismatch', true)->count(),
+                'stock_conflict' => $base()->where('stock_conflict', true)->count(),
+                'can_review' => Auth::user()->isOwner(),
+            ],
+        ]);
+    }
+
+    /**
+     * POST /api/operations/{id}/validate — étape D5 : le propriétaire valide
+     * une vente « à valider » (reçue plus de 7 jours après, date dans le
+     * futur, article supprimé…). Elle reste comptée, comme avant.
+     */
+    public function validateReview(string $id): JsonResponse
+    {
+        $operation = $this->pendingOperationForReview($id);
+        if ($operation instanceof JsonResponse) {
+            return $operation;
+        }
+
+        $operation->forceFill([
+            'review_status' => Operation::REVIEW_VALIDATED,
+            'reviewed_at' => now(),
+            'reviewed_by_user_id' => Auth::id(),
+        ])->save();
+
+        ActivityLogger::log(Auth::id(), 'operation.review_validated', Operation::class, $operation->id, [
+            'code' => $operation->code,
+            'reason' => $operation->review_reason,
+        ]);
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Vente validée',
+            'data' => $this->loadOperationForResponse($operation),
+        ]);
+    }
+
+    /**
+     * POST /api/operations/{id}/cancel — étape D5 : le propriétaire annule une
+     * vente « à valider », avec une raison. La décision est notée, puis la
+     * vente est supprimée comme depuis le web (opération et lignes) : le stock
+     * revient et elle sort de tous les totaux.
+     */
+    public function cancelReview(Request $request, string $id): JsonResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'reason' => 'required|string|min:3|max:500',
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['success' => false, 'message' => 'Erreur de validation', 'errors' => $validator->errors()], 422);
+        }
+
+        $operation = $this->pendingOperationForReview($id);
+        if ($operation instanceof JsonResponse) {
+            return $operation;
+        }
+
+        DB::transaction(function () use ($operation, $request) {
+            $operation->forceFill([
+                'review_status' => Operation::REVIEW_CANCELLED,
+                'reviewed_at' => now(),
+                'reviewed_by_user_id' => Auth::id(),
+                'review_note' => trim((string) $request->input('reason')),
+            ])->save();
+
+            OperationService::delete($operation);
+        });
+
+        ActivityLogger::log(Auth::id(), 'operation.review_cancelled', Operation::class, $operation->id, [
+            'code' => $operation->code,
+            'total' => $operation->total_amount,
+            'reason' => trim((string) $request->input('reason')),
+        ]);
+
+        return response()->json(['success' => true, 'message' => 'Vente annulée']);
+    }
+
+    /** Vente « à valider » du compte, décidable par le propriétaire seul. */
+    private function pendingOperationForReview(string $id): Operation|JsonResponse
+    {
+        if (!Auth::user()->isOwner()) {
+            return response()->json(['success' => false, 'message' => 'Non autorisé'], 403);
+        }
+
+        $operation = Operation::where('id', $id)->where('user_id', CurrentAccount::id())->first();
+        if (!$operation) {
+            return response()->json(['success' => false, 'message' => 'Opération introuvable'], 404);
+        }
+
+        if ($operation->review_status !== Operation::REVIEW_PENDING) {
+            return response()->json([
+                'success' => false,
+                'code' => 'NOT_PENDING_REVIEW',
+                'message' => "Cette vente n'est pas à valider",
+            ], 409);
+        }
+
+        return $operation;
     }
 }

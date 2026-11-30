@@ -196,6 +196,7 @@ class AnalyticsController extends Controller
                                     SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as expenses
                                 FROM transactions
                                 WHERE user_id = ?
+                                    AND deleted_at IS NULL
                                     AND created_at BETWEEN ? AND ?
                                 GROUP BY TO_CHAR(created_at, 'YYYY-MM-01')::date
                             ) monthly
@@ -213,6 +214,7 @@ class AnalyticsController extends Controller
                                     SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as expenses
                                 FROM transactions
                                 WHERE user_id = ?
+                                    AND deleted_at IS NULL
                                     AND created_at BETWEEN ? AND ?
                                 GROUP BY DATE_FORMAT(created_at, '%Y-%m-01')
                             ) monthly
@@ -242,6 +244,7 @@ class AnalyticsController extends Controller
                                     SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as expenses
                                 FROM transactions
                                 WHERE user_id = ?
+                                    AND deleted_at IS NULL
                                     AND created_at BETWEEN ? AND ?
                                 GROUP BY DATE(created_at)
                             ) daily
@@ -259,6 +262,7 @@ class AnalyticsController extends Controller
                                     SUM(CASE WHEN type = 'expense' THEN amount ELSE 0 END) as expenses
                                 FROM transactions
                                 WHERE user_id = ?
+                                    AND deleted_at IS NULL
                                     AND created_at BETWEEN ? AND ?
                                 GROUP BY DATE(created_at)
                             ) daily

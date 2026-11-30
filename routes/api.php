@@ -137,6 +137,10 @@ Route::middleware(['auth:sanctum', 'active_member', 'must_change_password', 'acc
 
     // Operations routes (paniers multi-articles — étape 2)
     Route::get('/operations', [OperationController::class, 'index']);
+    // Étape D5 : ventes reçues hors ligne « à valider » (déclarée avant {id}).
+    Route::get('/operations/review-summary', [OperationController::class, 'reviewSummary']);
+    Route::post('/operations/{id}/validate', [OperationController::class, 'validateReview']);
+    Route::post('/operations/{id}/cancel', [OperationController::class, 'cancelReview']);
     Route::get('/operations/{id}', [OperationController::class, 'show']);
     Route::post('/operations', [OperationController::class, 'store']);
     Route::delete('/operations/{id}', [OperationController::class, 'destroy']);
