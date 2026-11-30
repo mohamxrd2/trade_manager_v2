@@ -89,6 +89,12 @@ Route::middleware(['auth:sanctum', 'active_member', 'must_change_password', 'acc
 
     // App mobile : jeton de CET appareil (renouvellement, déconnexion) et mes appareils.
     Route::post('/auth/token/refresh', [MobileTokenController::class, 'refresh'])->name('auth.token.refresh');
+
+    // Synchronisation de l'app mobile (étape D2) — permise même à une app trop
+    // ancienne (décision 7, EnsureMinimumAppVersion).
+    Route::post('/sync/operations', [\App\Http\Controllers\API\SyncController::class, 'operations'])
+        ->middleware('throttle:60,1')
+        ->name('sync.operations');
     Route::post('/auth/token/logout', [MobileTokenController::class, 'logout'])->name('auth.token.logout');
     Route::get('/auth/devices', [MobileTokenController::class, 'devices'])->name('auth.devices');
     Route::delete('/auth/devices/{id}', [MobileTokenController::class, 'revokeDevice'])->name('auth.devices.revoke');

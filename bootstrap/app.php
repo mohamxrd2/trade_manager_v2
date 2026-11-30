@@ -39,6 +39,8 @@ return Application::configure(basePath: dirname(__DIR__))
         // Journalise les requêtes API lentes (durée, SQL) — voir LogSlowRequests.
         $middleware->api(append: [
             \App\Http\Middleware\LogSlowRequests::class,
+            // Décision 7 : version minimale de l'app mobile (inactif par défaut).
+            \App\Http\Middleware\EnsureMinimumAppVersion::class,
         ]);
 
         // sendBeacon (Core Web Vitals) ne peut pas joindre de jeton CSRF ;

@@ -6,6 +6,7 @@ use App\Exceptions\BasketStockException;
 use App\Exceptions\BasketValidationException;
 use App\Http\Controllers\Controller;
 use App\Models\Operation;
+use App\Services\OperationIntake;
 use App\Services\OperationService;
 use App\Services\TransactionSearchParser;
 use App\Support\ActivityLogger;
@@ -22,8 +23,6 @@ use Illuminate\Support\Str;
 
 class OperationController extends Controller
 {
-    private const PAYMENT_METHODS = ['especes', 'orange_money', 'moov_money', 'wave', 'mtn_money', 'virement', 'autre'];
-
     /**
      * Même garde que TransactionController::rollbackAnyOpenTransaction() —
      * voir ce commentaire pour le contexte (état de transaction hérité
@@ -38,286 +37,23 @@ class OperationController extends Controller
         }
     }
 
-    private function findByIdempotencyKey(string $idempotencyKey): ?Operation
-    {
-        return Operation::where('user_id', CurrentAccount::id())
-            ->where('idempotency_key', $idempotencyKey)
-            ->first();
-    }
-
-    /** Code provisoire d'un ticket hors ligne : « H-<appareil>-0007 » (décision 2). */
-    public const OFFLINE_CODE_PATTERN = '/^H-[A-Z0-9]{1,16}-\d{1,8}$/i';
-
-    private function findByOfflineCode(?string $offlineCode): ?Operation
-    {
-        if ($offlineCode === null) {
-            return null;
-        }
-
-        return Operation::withTrashed()
-            ->where('user_id', CurrentAccount::id())
-            ->where('offline_code', $offlineCode)
-            ->first();
-    }
-
-    private function isUniqueViolationOn(\Illuminate\Database\QueryException $e, string $needle): bool
-    {
-        return in_array((string) $e->getCode(), ['23505', '23000'], true)
-            && str_contains($e->getMessage(), $needle);
-    }
-
-    private function alreadyReceived(Operation $operation): JsonResponse
-    {
-        return response()->json([
-            'success' => true,
-            'message' => 'Opération déjà enregistrée',
-            'data' => $this->loadOperationForResponse($operation),
-        ], 200);
-    }
-
-    private function idConflict(): JsonResponse
-    {
-        return response()->json([
-            'success' => false,
-            'code' => 'OPERATION_ID_CONFLICT',
-            'message' => 'Cet identifiant est déjà utilisé par une autre opération',
-        ], 409);
-    }
-
-    private function isIdempotencyKeyConflict(\Illuminate\Database\QueryException $e, ?string $idempotencyKey): bool
-    {
-        if ($idempotencyKey === null) {
-            return false;
-        }
-
-        $sqlStateIndicatesIntegrityViolation = in_array((string) $e->getCode(), ['23505', '23000'], true);
-
-        return $sqlStateIndicatesIntegrityViolation && str_contains($e->getMessage(), 'idempotency_key');
-    }
-
     private function loadOperationForResponse(Operation $operation): Operation
     {
-        $operation->load([
-            'transactions' => function ($q) {
-                $q->orderBy('created_at');
-            },
-            'transactions.article',
-            'transactions.variation',
-            'client',
-            'createdBy',
-        ]);
-
-        $operation->transactions->each(function ($transaction) {
-            $transaction->article?->makeHidden('user');
-            $transaction->variation?->makeHidden('article');
-        });
-
-        // "Caissier : {nom}" sur le ticket de caisse — voir le commentaire de
-        // l'accesseur sur le modèle pour pourquoi ce n'est pas dans $appends.
-        $operation->append(['author_name', 'created_by']);
-        $operation->makeHidden(['createdBy', 'user']);
-
-        return $operation;
+        return OperationIntake::present($operation);
     }
 
     /**
      * POST /api/operations — encaisse un panier (vente multi-articles) ou
-     * enregistre une dépense/un apport/un retrait à une seule ligne, via
-     * OperationService::create() (voir ce service pour le verrouillage du
-     * stock, la fusion des lignes dupliquées et le calcul espèces).
+     * enregistre une dépense/un apport/un retrait. Toute la logique est dans
+     * OperationIntake (même chemin que l'envoi par lot du téléphone,
+     * POST /api/sync/operations) puis OperationService::create() (verrouillage
+     * du stock, fusion des lignes dupliquées, calcul espèces).
      */
     public function store(Request $request): JsonResponse
     {
-        try {
-            $type = $request->input('type');
+        $result = OperationIntake::handle($request->all(), $request->header('Idempotency-Key'));
 
-            // Une permission par type d'opération — jamais de création
-            // "générique" : un caissier sans expenses.create ne peut pas
-            // enregistrer une dépense même s'il sait créer une vente.
-            $requiredPermission = match ($type) {
-                'sale' => Permissions::SALES_CREATE,
-                'expense' => Permissions::EXPENSES_CREATE,
-                'apport', 'retrait' => Permissions::DEPOSITS_MANAGE,
-                default => null,
-            };
-            if ($requiredPermission && Auth::user()->cannot($requiredPermission)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Non autorisé',
-                ], 403);
-            }
-
-            $validator = Validator::make($request->all(), [
-                'type' => 'required|in:sale,expense,apport,retrait',
-                'payment_method' => [
-                    $type === 'sale' || $type === 'apport' || $type === 'retrait' ? 'required' : 'nullable',
-                    'in:' . implode(',', self::PAYMENT_METHODS),
-                ],
-                'occurred_at' => 'nullable|date',
-                'client_id' => 'nullable|string|exists:clients,id,user_id,' . CurrentAccount::id(),
-                'note' => 'nullable|string|max:2000',
-                'amount_received' => 'nullable|numeric|min:0',
-                'lines' => 'required|array|min:1|max:100',
-                // Hors ligne, l'article ou la variation ont pu être supprimés depuis
-                // la vente : la ligne est gardée en instantané (OperationService).
-                'lines.*.article_id' => $type !== 'sale' ? 'prohibited' : ($request->boolean('offline') ? 'required|uuid' : 'required|string|exists:articles,id'),
-                'lines.*.variation_id' => $request->boolean('offline') ? 'nullable|uuid' : 'nullable|string|exists:variations,id',
-                'lines.*.quantity' => $type === 'sale' ? 'required|integer|min:1' : 'prohibited',
-                'lines.*.unit_price' => $type === 'sale' ? 'required|numeric|min:0' : 'prohibited',
-                'lines.*.amount' => $type === 'sale' ? 'prohibited' : 'required|numeric|gt:0',
-                'lines.*.name' => $type === 'expense' ? 'required|string|max:255' : 'nullable|string|max:255',
-                'lines.*.funding_source' => $type === 'apport' ? 'required|in:apport_personnel,collaborateur,pret,autre' : 'prohibited',
-                'lines.*.collaborator_id' => 'nullable|string|exists:collaborators,id,user_id,' . CurrentAccount::id(),
-                'lines.*.note' => 'nullable|string|max:2000',
-                // Téléphone (étape D1) — jamais envoyés par le web.
-                'id' => 'nullable|uuid',
-                'offline' => 'nullable|boolean',
-                'offline_code' => [
-                    $type === 'sale' && $request->boolean('offline') ? 'required' : 'nullable',
-                    'string',
-                    'max:40',
-                    'regex:' . self::OFFLINE_CODE_PATTERN,
-                ],
-            ]);
-
-            if ($validator->fails()) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Erreur de validation',
-                    'errors' => $validator->errors(),
-                ], 422);
-            }
-
-            if ($type === 'apport') {
-                foreach ($request->input('lines') as $i => $line) {
-                    if (($line['funding_source'] ?? null) === 'collaborateur' && empty($line['collaborator_id'])) {
-                        return response()->json([
-                            'success' => false,
-                            'message' => "collaborator_id est obligatoire quand funding_source=collaborateur (ligne " . ($i + 1) . ')',
-                        ], 422);
-                    }
-                }
-            }
-
-            $idempotencyKey = $request->header('Idempotency-Key');
-
-            if (!$idempotencyKey) {
-                return response()->json([
-                    'success' => false,
-                    'message' => "L'en-tête Idempotency-Key est obligatoire",
-                ], 422);
-            }
-
-            if (!Str::isUuid($idempotencyKey)) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'En-tête Idempotency-Key invalide (UUID attendu)',
-                ], 422);
-            }
-
-            $this->rollbackAnyOpenTransaction();
-
-            $existing = $this->findByIdempotencyKey($idempotencyKey);
-            if ($existing) {
-                return $this->alreadyReceived($existing);
-            }
-
-            $offline = $request->boolean('offline');
-            $offlineCode = $request->input('offline_code');
-            $operationId = $request->input('id');
-
-            // Même ticket hors ligne renvoyé sous une autre clé : c'est la même vente.
-            if ($existing = $this->findByOfflineCode($offlineCode)) {
-                return $this->alreadyReceived($existing);
-            }
-
-            // Identifiant choisi par le téléphone déjà pris (ce compte ou un autre) :
-            // jamais d'écrasement, jamais de fuite de l'opération d'un autre compte.
-            if ($operationId !== null && Operation::withTrashed()->whereKey($operationId)->exists()) {
-                return $this->idConflict();
-            }
-
-            $lines = array_map(function ($line) use ($type) {
-                if ($type === 'apport') {
-                    $line['collaborator_id'] = ($line['funding_source'] ?? null) === 'collaborateur'
-                        ? ($line['collaborator_id'] ?? null)
-                        : null;
-                } elseif ($type === 'retrait') {
-                    $line['name'] = $line['name'] ?? 'Retrait';
-                } elseif ($type !== 'sale' && empty($line['name'])) {
-                    $line['name'] = $type === 'apport' ? 'Apport de fonds' : ($line['name'] ?? '');
-                }
-
-                return $line;
-            }, $request->input('lines'));
-
-            try {
-                $operation = DB::transaction(function () use ($request, $type, $lines, $idempotencyKey, $offline, $offlineCode, $operationId) {
-                    return OperationService::create([
-                        'user_id' => CurrentAccount::id(),
-                        'created_by_user_id' => CurrentAccount::actorId(),
-                        'type' => $type,
-                        'payment_method' => $request->input('payment_method'),
-                        'occurred_at' => $request->input('occurred_at'),
-                        'client_id' => $request->input('client_id'),
-                        'note' => $request->input('note'),
-                        'amount_received' => $request->input('amount_received'),
-                        'idempotency_key' => $idempotencyKey,
-                        'id' => $operationId,
-                        'offline' => $offline,
-                        'offline_code' => $offlineCode,
-                        'lines' => $lines,
-                    ]);
-                });
-
-                return response()->json([
-                    'success' => true,
-                    'message' => 'Opération enregistrée avec succès',
-                    'data' => $this->loadOperationForResponse($operation),
-                ], 201);
-            } catch (\Illuminate\Database\QueryException $e) {
-                // Deux envois simultanés de la même opération : l'un gagne, l'autre
-                // renvoie le résultat du premier.
-                $this->rollbackAnyOpenTransaction();
-
-                if ($this->isIdempotencyKeyConflict($e, $idempotencyKey) && ($existing = $this->findByIdempotencyKey($idempotencyKey))) {
-                    return $this->alreadyReceived($existing);
-                }
-                if ($this->isUniqueViolationOn($e, 'offline_code') && ($existing = $this->findByOfflineCode($offlineCode))) {
-                    return $this->alreadyReceived($existing);
-                }
-                if ($operationId !== null && Operation::withTrashed()->whereKey($operationId)->exists()) {
-                    return $this->idConflict();
-                }
-
-                throw $e;
-            }
-        } catch (BasketStockException $e) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Stock insuffisant',
-                'lines' => $e->lines,
-            ], 422);
-        } catch (BasketValidationException $e) {
-            return response()->json([
-                'success' => false,
-                'message' => $e->getMessage(),
-            ], 422);
-        } catch (\Exception $e) {
-            Log::error("Erreur lors de la création de l'opération", [
-                'exception_class' => get_class($e),
-                'message' => $e->getMessage(),
-                'file' => $e->getFile(),
-                'line' => $e->getLine(),
-                'trace' => $e->getTraceAsString(),
-            ]);
-
-            return response()->json([
-                'success' => false,
-                'message' => "Erreur lors de la création de l'opération",
-                'error' => $e->getMessage(),
-            ], 500);
-        }
+        return response()->json($result['body'], $result['status']);
     }
 
     public function show(string $id): JsonResponse
@@ -494,7 +230,7 @@ class OperationController extends Controller
         // Code provisoire d'un ticket hors ligne (« H-<appareil>-0007 ») : la
         // vente reste retrouvable après la synchro (décision 2). Cumulé à la
         // recherche texte habituelle, qui garde exactement ses résultats.
-        if (preg_match(self::OFFLINE_CODE_PATTERN, trim($q))) {
+        if (preg_match(OperationIntake::OFFLINE_CODE_PATTERN, trim($q))) {
             $offlineCode = strtoupper(trim($q));
             $query->where(function ($outer) use ($offlineCode, $q, $timezone) {
                 $outer->whereRaw('upper(offline_code) = ?', [$offlineCode])
