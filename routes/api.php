@@ -95,6 +95,13 @@ Route::middleware(['auth:sanctum', 'active_member', 'must_change_password', 'acc
     Route::post('/sync/operations', [\App\Http\Controllers\API\SyncController::class, 'operations'])
         ->middleware('throttle:60,1')
         ->name('sync.operations');
+    // Étape D4 : changements depuis le dernier passage, et stock complet.
+    Route::get('/sync/changes', [\App\Http\Controllers\API\SyncController::class, 'changes'])
+        ->middleware('throttle:120,1')
+        ->name('sync.changes');
+    Route::get('/sync/stock', [\App\Http\Controllers\API\SyncController::class, 'stock'])
+        ->middleware('throttle:60,1')
+        ->name('sync.stock');
     Route::post('/auth/token/logout', [MobileTokenController::class, 'logout'])->name('auth.token.logout');
     Route::get('/auth/devices', [MobileTokenController::class, 'devices'])->name('auth.devices');
     Route::delete('/auth/devices/{id}', [MobileTokenController::class, 'revokeDevice'])->name('auth.devices.revoke');
