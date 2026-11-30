@@ -393,3 +393,99 @@ test('PostgreSQL : 8 téléphones synchronisent en même temps sur le même arti
     expect(collect($third)->flatMap(fn ($r) => collect($r['json']['data']['results'])->pluck('status'))->countBy()->all())->toBe(['duplicate' => 16]);
     expect(Operation::where('user_id', $owner->id)->count())->toBe(18);
 })->skip(fn () => config('database.default') !== 'pgsql', 'Concurrence réelle : PostgreSQL uniquement.');
+
+/*
+| Mêmes permissions que le web, pour chaque rôle et pour des permissions
+| personnalisées : chaque type d'élément est tenté par la route web
+| (POST /api/operations ou /api/clients) puis par la synchro ; les deux
+| décisions (accepté / refusé) doivent être identiques.
+*/
+function syncPermissionCases(Article $article): array
+{
+    return [
+        'vente' => fn () => ['type' => 'sale', 'payment_method' => 'especes', 'lines' => [['article_id' => $article->id, 'quantity' => 1, 'unit_price' => 5000]]],
+        'dépense' => fn () => ['type' => 'expense', 'lines' => [['name' => 'Transport', 'amount' => 1000]]],
+        'apport' => fn () => ['type' => 'apport', 'payment_method' => 'especes', 'lines' => [['amount' => 10000, 'funding_source' => 'apport_personnel']]],
+        'retrait' => fn () => ['type' => 'retrait', 'payment_method' => 'especes', 'lines' => [['amount' => 2000]]],
+        'client' => fn () => ['name' => 'Client ' . Str::random(4)],
+    ];
+}
+
+/** @return array<string, array{web: bool, sync: bool}> */
+function compareWebAndSync($test, User $user, Article $article): array
+{
+    $decisions = [];
+    $n = 0;
+    foreach (syncPermissionCases($article) as $label => $payload) {
+        $isClient = $label === 'client';
+        $n++;
+
+        $web = $test->actingAs($user)
+            ->withHeaders(['Idempotency-Key' => (string) Str::uuid()])
+            ->postJson($isClient ? '/api/clients' : '/api/operations', $payload());
+        expect($web->status())->toBeIn([201, 403]);
+
+        $data = $payload();
+        if (!$isClient && $data['type'] === 'sale') {
+            $data['offline_code'] = sprintf('H-PERM-%04d', $n + random_int(0, 9000));
+        }
+        $sync = $test->actingAs($user)->postJson('/api/sync/operations', ['items' => [[
+            'kind' => $isClient ? 'client' : 'operation',
+            'idempotency_key' => (string) Str::uuid(),
+            'data' => $data,
+        ]]])->assertOk()->json('data.results.0');
+        expect($sync['status'])->toBeIn(['created', 'rejected']);
+        if ($sync['status'] === 'rejected') {
+            expect($sync['reason'])->toBe('forbidden');
+        }
+
+        $decisions[$label] = ['web' => $web->status() === 201, 'sync' => $sync['status'] === 'created'];
+    }
+
+    return $decisions;
+}
+
+test('mêmes permissions que le web pour chaque rôle', function (?string $role, array $expected) {
+    $owner = syncOwner();
+    $user = $role === null ? $owner : User::create([
+        'account_id' => $owner->id,
+        'role' => $role,
+        'first_name' => 'Membre',
+        'last_name' => $role,
+        'username' => $role . '_' . Str::random(6),
+        'password' => 'irrelevant',
+    ]);
+    $article = syncArticle($owner, 100);
+
+    $decisions = compareWebAndSync($this, $user, $article);
+
+    foreach ($decisions as $label => $d) {
+        expect($d['sync'])->toBe($d['web'], "« {$label} » : la synchro doit décider comme le web");
+    }
+    // Et ce que le web décide est bien ce que le rôle prévoit.
+    expect(collect($decisions)->map(fn ($d) => $d['web'])->all())->toBe($expected);
+})->with([
+    'propriétaire' => [null, ['vente' => true, 'dépense' => true, 'apport' => true, 'retrait' => true, 'client' => true]],
+    'manager' => ['manager', ['vente' => true, 'dépense' => true, 'apport' => true, 'retrait' => true, 'client' => true]],
+    'caissier' => ['cashier', ['vente' => true, 'dépense' => true, 'apport' => false, 'retrait' => false, 'client' => false]],
+    'gestionnaire de stock' => ['stock_manager', ['vente' => false, 'dépense' => false, 'apport' => false, 'retrait' => false, 'client' => false]],
+    'comptable' => ['accountant', ['vente' => false, 'dépense' => false, 'apport' => false, 'retrait' => false, 'client' => false]],
+]);
+
+test('mêmes permissions que le web avec des permissions personnalisées (ajoutées et retirées)', function () {
+    $owner = syncOwner();
+    $cashier = syncCashier($owner);
+    $article = syncArticle($owner, 100);
+    // Ajoutées : créer des clients, gérer apports/retraits. Retirée : dépenses.
+    MemberPermission::create(['user_id' => $cashier->id, 'permission' => 'clients.manage', 'granted' => true]);
+    MemberPermission::create(['user_id' => $cashier->id, 'permission' => 'deposits.manage', 'granted' => true]);
+    MemberPermission::create(['user_id' => $cashier->id, 'permission' => 'expenses.create', 'granted' => false]);
+
+    $decisions = compareWebAndSync($this, $cashier, $article);
+
+    foreach ($decisions as $label => $d) {
+        expect($d['sync'])->toBe($d['web'], "« {$label} » : la synchro doit décider comme le web");
+    }
+    expect(collect($decisions)->map(fn ($d) => $d['web'])->all())
+        ->toBe(['vente' => true, 'dépense' => false, 'apport' => true, 'retrait' => true, 'client' => true]);
+});
