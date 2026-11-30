@@ -34,6 +34,8 @@ class Permissions
     public const STOCK_VIEW = 'stock.view';
     public const STOCK_EDIT = 'stock.edit';
     public const STOCK_RESTOCK = 'stock.restock';
+    /** Voir et modifier le prix d'achat (cost_price) et tout ce qui en découle. */
+    public const STOCK_COSTS = 'stock.costs';
     public const INVOICES_VIEW = 'invoices.view';
     public const INVOICES_MANAGE = 'invoices.manage';
     public const CLIENTS_VIEW = 'clients.view';
@@ -58,6 +60,7 @@ class Permissions
         self::STOCK_VIEW,
         self::STOCK_EDIT,
         self::STOCK_RESTOCK,
+        self::STOCK_COSTS,
         self::INVOICES_VIEW,
         self::INVOICES_MANAGE,
         self::CLIENTS_VIEW,
@@ -78,8 +81,9 @@ class Permissions
             // Un caissier note aussi les dépenses qu'il paie depuis la caisse
             // (retirable membre par membre via member_permissions).
             'cashier' => [self::SALES_CREATE, self::SALES_VIEW_OWN, self::STOCK_VIEW, self::CLIENTS_VIEW, self::EXPENSES_CREATE],
-            'stock_manager' => [self::STOCK_VIEW, self::STOCK_EDIT, self::STOCK_RESTOCK],
+            'stock_manager' => [self::STOCK_VIEW, self::STOCK_EDIT, self::STOCK_RESTOCK, self::STOCK_COSTS],
             'accountant' => [
+                self::STOCK_COSTS,
                 self::WALLET_VIEW_BALANCE,
                 self::ANALYTICS_VIEW,
                 self::EXPENSES_VIEW,

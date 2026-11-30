@@ -51,6 +51,29 @@ class Variation extends Model
         'low_stock_threshold' => 'integer',
     ];
 
+    /** Champs réservés à la permission stock.costs (prix d'achat). */
+    public const COST_FIELDS = ['cost_price'];
+
+    /**
+     * Le prix d'achat n'est JAMAIS sérialisé sans la permission stock.costs :
+     * routes web, variations imbriquées dans un article, lignes de vente,
+     * synchro de l'app, exports — tous passent par ici. Sans utilisateur
+     * connecté (tâche planifiée, console), il est masqué aussi.
+     */
+    public static function viewerSeesCosts(): bool
+    {
+        $user = \Illuminate\Support\Facades\Auth::user();
+
+        return $user !== null && $user->can(\App\Support\Permissions::STOCK_COSTS);
+    }
+
+    public function toArray()
+    {
+        $array = parent::toArray();
+
+        return self::viewerSeesCosts() ? $array : array_diff_key($array, array_flip(self::COST_FIELDS));
+    }
+
     /**
      * The accessors to append to the model's array form.
      *

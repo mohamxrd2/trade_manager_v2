@@ -143,6 +143,12 @@ class SyncChangesService
         $scopes = [];
         if ($user->can(Permissions::STOCK_VIEW)) {
             array_push($scopes, 'articles', 'variations', 'stock');
+            // Prix d'achat visibles dans les variations : gagner ou perdre
+            // stock.costs change ce que contiennent les fiches déjà reçues →
+            // synchro complète (le téléphone les remplace toutes).
+            if ($user->can(Permissions::STOCK_COSTS)) {
+                $scopes[] = 'costs';
+            }
         }
         if ($user->can(Permissions::CLIENTS_VIEW)) {
             $scopes[] = 'clients';
