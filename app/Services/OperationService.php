@@ -165,7 +165,7 @@ class OperationService
                 ]
                 : [];
 
-            $transaction = Transaction::create([
+            $transaction = new Transaction([
                 'user_id' => $userId,
                 'operation_id' => $operation->id,
                 'article_id' => $line['article_id'] ?? null,
@@ -189,6 +189,14 @@ class OperationService
                 'idempotency_key' => $line['idempotency_key'] ?? null,
                 ...$offlineLine,
             ]);
+            if ($offline) {
+                // Vente hors ligne : la ligne est datée du jour RÉEL de la vente
+                // (Portefeuille et analyses datent les lignes par created_at),
+                // pas du jour de la synchro. updated_at reste la réception :
+                // GET /api/sync/changes la voit bien comme un changement.
+                $transaction->created_at = $occurredAt;
+            }
+            $transaction->save();
 
             $createdTransactions->push($transaction);
 

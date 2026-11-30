@@ -222,3 +222,26 @@ test('GET /api/transactions : chaque ligne porte l’état de son opération (nu
     expect($offlineRow['operation_review']['offline_code'])->toStartWith('H-TEL1-');
     expect($webRow['operation_review'])->toBeNull();
 });
+
+test('vente hors ligne : ses lignes sont datées du jour réel de la vente (Portefeuille, analyses), pas du jour de la synchro', function () {
+    $owner = reviewOwner();
+    $article = reviewArticle($owner, 10);
+    $sale = reviewSync($this, $owner, $article, 2, '2026-11-20T15:30:00Z');
+
+    $line = Transaction::where('operation_id', $sale['id'])->sole();
+    expect($line->created_at->toIso8601ZuluString())->toBe('2026-11-20T15:30:00Z');
+    // Modifiée à la réception : la synchro des changements (D4) la voit.
+    expect($line->updated_at->toIso8601ZuluString())->toBe('2026-12-01T10:00:00Z');
+
+    // Le Portefeuille la range au 20 novembre, comme son code.
+    $row = collect($this->actingAs($owner)->getJson('/api/transactions')->json('data'))->firstWhere('operation_id', $sale['id']);
+    expect($row['created_at'])->toStartWith('2026-11-20');
+    expect($sale['code'])->toBe('V-261120-0001');
+
+    // Une vente en ligne (web) reste datée de son enregistrement.
+    $web = $this->actingAs($owner)->withHeaders(['Idempotency-Key' => (string) Str::uuid()])->postJson('/api/operations', [
+        'type' => 'sale', 'payment_method' => 'wave', 'occurred_at' => '2026-11-25T09:00:00Z',
+        'lines' => [['article_id' => $article->id, 'quantity' => 1, 'unit_price' => 5000]],
+    ])->assertStatus(201)->json('data');
+    expect(Transaction::where('operation_id', $web['id'])->sole()->created_at->toIso8601ZuluString())->toBe('2026-12-01T10:00:00Z');
+});
