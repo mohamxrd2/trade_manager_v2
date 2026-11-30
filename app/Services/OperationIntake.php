@@ -5,6 +5,7 @@ namespace App\Services;
 use App\Exceptions\BasketStockException;
 use App\Exceptions\BasketValidationException;
 use App\Models\Operation;
+use App\Models\User;
 use App\Support\CurrentAccount;
 use App\Support\Permissions;
 use Illuminate\Support\Facades\Auth;
@@ -34,10 +35,41 @@ class OperationIntake
     public const OFFLINE_CODE_PATTERN = '/^H-[A-Z0-9]{1,16}-\d{1,8}$/i';
 
     /**
+     * Auteur enregistré (`created_by_user_id`) d'une opération reçue par la
+     * synchro. Par défaut : l'utilisateur du jeton. Une opération faite hors
+     * ligne peut être envoyée plus tard par un AUTRE utilisateur du même compte
+     * (appareil déconnecté, session expirée, puis reconnexion d'un collègue
+     * sur le téléphone) : l'auteur d'origine est alors gardé — sa caisse du
+     * jour, ses ventes, ses droits « voir mes ventes » — à condition qu'il
+     * appartienne au MÊME compte et ait toujours la permission de ce type
+     * d'opération. Sinon, l'utilisateur du jeton (jamais un utilisateur d'un
+     * autre compte).
+     */
+    private static function resolveAuthor(?string $authorId, ?string $requiredPermission): ?string
+    {
+        $actorId = CurrentAccount::actorId();
+        if ($authorId === null || $authorId === $actorId || ! Str::isUuid($authorId)) {
+            return $actorId;
+        }
+
+        $author = User::find($authorId);
+        if (! $author || $author->accountId() !== CurrentAccount::id()) {
+            return $actorId;
+        }
+        if ($requiredPermission && $author->cannot($requiredPermission)) {
+            return $actorId;
+        }
+
+        return $author->id;
+    }
+
+    /**
      * @param  array<string, mixed>  $input  corps de la requête
+     * @param  string|null  $authorId  synchro hors ligne seulement : l'utilisateur
+     *   qui a réellement fait l'opération sur le téléphone (voir resolveAuthor)
      * @return array{status: int, body: array<string, mixed>}
      */
-    public static function handle(array $input, ?string $idempotencyKey): array
+    public static function handle(array $input, ?string $idempotencyKey, ?string $authorId = null): array
     {
         try {
             $type = $input['type'] ?? null;
@@ -161,10 +193,11 @@ class OperationIntake
             }, $input['lines']);
 
             try {
-                $operation = DB::transaction(function () use ($input, $type, $lines, $idempotencyKey, $offline, $offlineCode, $operationId) {
+                $createdBy = self::resolveAuthor($authorId, $requiredPermission);
+                $operation = DB::transaction(function () use ($input, $type, $lines, $idempotencyKey, $offline, $offlineCode, $operationId, $createdBy) {
                     return OperationService::create([
                         'user_id' => CurrentAccount::id(),
-                        'created_by_user_id' => CurrentAccount::actorId(),
+                        'created_by_user_id' => $createdBy,
                         'type' => $type,
                         'payment_method' => $input['payment_method'] ?? null,
                         'occurred_at' => $input['occurred_at'] ?? null,

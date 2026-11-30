@@ -78,7 +78,12 @@ class SyncController extends Controller
                 $result = ClientIntake::handle($item['data'], $item['idempotency_key']);
             } else {
                 // Tout ce qui passe par la synchro a été fait hors ligne.
-                $result = OperationIntake::handle(['offline' => true] + $item['data'], $item['idempotency_key']);
+                // `author_id` : qui a fait l'opération sur le téléphone (gardé
+                // s'il est du même compte, voir OperationIntake::resolveAuthor).
+                $data = $item['data'];
+                $authorId = is_string($data['author_id'] ?? null) ? $data['author_id'] : null;
+                unset($data['author_id']);
+                $result = OperationIntake::handle(['offline' => true] + $data, $item['idempotency_key'], $authorId);
             }
         } catch (\Throwable $e) {
             // Ne doit pas arriver (les Intake rendent déjà une réponse 500) ;
