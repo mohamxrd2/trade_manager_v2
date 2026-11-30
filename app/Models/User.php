@@ -240,6 +240,7 @@ class User extends Authenticatable
                 FROM transactions 
                 WHERE transactions.article_id = articles.id 
                 AND transactions.type = \'sale\'
+                AND transactions.deleted_at IS NULL
                 ), 0) * 100.0 / articles.quantity
             ) BETWEEN ? AND 100', [$lowStockThreshold])
             ->count();
@@ -260,6 +261,7 @@ class User extends Authenticatable
                 SELECT article_id, SUM(quantity) as sold_quantity
                 FROM transactions 
                 WHERE type = 'sale'
+                    AND deleted_at IS NULL
                 GROUP BY article_id
             ) sales ON articles.id = sales.article_id
             WHERE articles.user_id = ?
@@ -283,6 +285,7 @@ class User extends Authenticatable
                 SELECT article_id, SUM(quantity) as sold_quantity
                 FROM transactions 
                 WHERE type = 'sale'
+                    AND deleted_at IS NULL
                 GROUP BY article_id
             ) sales ON articles.id = sales.article_id
             WHERE articles.user_id = ?

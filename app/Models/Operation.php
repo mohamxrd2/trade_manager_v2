@@ -46,6 +46,9 @@ class Operation extends Model
 
     /** Statut « à valider » par le propriétaire (décision 4). */
     public const REVIEW_PENDING = 'pending';
+    /** Décision du propriétaire (étape D5). */
+    public const REVIEW_VALIDATED = 'validated';
+    public const REVIEW_CANCELLED = 'cancelled';
 
     /** Raisons du statut « à valider ». */
     public const REVIEW_REASON_TOO_OLD = 'too_old';         // plus de 7 jours avant sa réception
