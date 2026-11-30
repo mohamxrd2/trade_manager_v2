@@ -69,11 +69,38 @@ class Transaction extends Model
     protected $appends = [
         'operation_code',
         'created_by',
+        'operation_review',
     ];
 
     public function getOperationCodeAttribute(): ?string
     {
         return $this->operation?->code;
+    }
+
+    /**
+     * Étape D5 — vente reçue hors ligne : statut « à valider », raison, écart de
+     * prix, stock devenu négatif, code provisoire du ticket. null pour une
+     * opération ordinaire (cas du web) ou si l'opération n'est pas chargée
+     * (jamais de requête supplémentaire ici).
+     *
+     * @return array{review_status: ?string, review_reason: ?string, price_mismatch: bool, stock_conflict: bool, offline_code: ?string}|null
+     */
+    public function getOperationReviewAttribute(): ?array
+    {
+        if (!$this->relationLoaded('operation') || !$this->operation) {
+            return null;
+        }
+
+        $operation = $this->operation;
+        $flagged = $operation->review_status !== null || $operation->price_mismatch || $operation->stock_conflict || $operation->offline_code !== null;
+
+        return $flagged ? [
+            'review_status' => $operation->review_status,
+            'review_reason' => $operation->review_reason,
+            'price_mismatch' => (bool) $operation->price_mismatch,
+            'stock_conflict' => (bool) $operation->stock_conflict,
+            'offline_code' => $operation->offline_code,
+        ] : null;
     }
 
     /**

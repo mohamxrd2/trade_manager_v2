@@ -202,3 +202,23 @@ test('correction : une vente supprimée depuis le web ne compte plus dans la val
     expect((float) $owner->fresh()->total_stock_value)->toBe(10000.0);
     expect($owner->fresh()->total_low_stock)->toBe(0);
 });
+
+test('GET /api/transactions : chaque ligne porte l’état de son opération (null pour une vente ordinaire)', function () {
+    $owner = reviewOwner();
+    $article = reviewArticle($owner, 1);
+    $offline = reviewSync($this, $owner, $article, 3, '2026-11-20T09:00:00Z', price: 4500);
+    $this->actingAs($owner)->withHeaders(['Idempotency-Key' => (string) Str::uuid()])->postJson('/api/operations', [
+        'type' => 'sale', 'payment_method' => 'wave',
+        'lines' => [['article_id' => reviewArticle($owner)->id, 'quantity' => 1, 'unit_price' => 5000]],
+    ])->assertStatus(201);
+
+    $rows = collect($this->actingAs($owner)->getJson('/api/transactions')->assertOk()->json('data'));
+    $offlineRow = $rows->firstWhere('operation_id', $offline['id']);
+    $webRow = $rows->firstWhere('operation_id', '!=', $offline['id']);
+
+    expect($offlineRow['operation_review'])->toMatchArray([
+        'review_status' => 'pending', 'review_reason' => 'too_old', 'price_mismatch' => true, 'stock_conflict' => true,
+    ]);
+    expect($offlineRow['operation_review']['offline_code'])->toStartWith('H-TEL1-');
+    expect($webRow['operation_review'])->toBeNull();
+});
