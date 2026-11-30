@@ -12,6 +12,8 @@
 use Illuminate\Database\Schema\Blueprint;
 use Illuminate\Support\Facades\Schema;
 
+require_once __DIR__ . '/sync-tombstones-schema.php';
+
 if (!defined('OFFLINE_D1_MIGRATIONS')) {
     define('OFFLINE_D1_MIGRATIONS', [
     '2026_11_29_100000_add_offline_fields_to_operations_table.php',
@@ -202,5 +204,7 @@ function createOfflineFieldsTestSchema(): void
     foreach (offlineD1Migrations() as $migration) {
         $migration->up();
     }
+
+    createSyncTombstonesTestTable();
 }
 

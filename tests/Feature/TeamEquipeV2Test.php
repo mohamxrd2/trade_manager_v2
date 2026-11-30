@@ -12,6 +12,8 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
+require_once __DIR__ . '/../Support/sync-tombstones-schema.php';
+
 /*
 |--------------------------------------------------------------------------
 | Chantier "Équipe" étape 2 — schéma minimal, compatible SQLite ET
@@ -259,6 +261,7 @@ beforeEach(function () {
     DB::purge('sqlite');
 
     createTeamEquipeV2TestSchema();
+    createSyncTombstonesTestTable();
 });
 
 /*

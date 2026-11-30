@@ -10,6 +10,8 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
+require_once __DIR__ . '/../Support/sync-tombstones-schema.php';
+
 /*
 |--------------------------------------------------------------------------
 | fix/api-missing-routes — routes « fantômes ».
@@ -263,6 +265,7 @@ beforeEach(function () {
     DB::purge('sqlite');
 
     createDeadRoutesTestSchema();
+    createSyncTombstonesTestTable();
 });
 
 function deadRoutesOwner(): User
