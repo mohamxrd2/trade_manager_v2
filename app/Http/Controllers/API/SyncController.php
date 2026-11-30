@@ -7,6 +7,11 @@ use App\Models\Client;
 use App\Models\Operation;
 use App\Services\ClientIntake;
 use App\Services\OperationIntake;
+use App\Services\StockSnapshot;
+use App\Services\SyncChangesService;
+use App\Support\Permissions;
+use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
@@ -138,5 +143,65 @@ class SyncController extends Controller
             'message' => $status >= 500 ? 'Erreur du serveur — renvoyer plus tard' : ($body['message'] ?? null),
             'errors' => $status === 422 ? ($body['errors'] ?? null) : null,
         ], fn ($v) => $v !== null);
+    }
+
+    /**
+     * GET /api/sync/changes?cursor=…&limit=… — tout ce qui a changé depuis le
+     * dernier passage (voir SyncChangesService pour le curseur). Sans curseur :
+     * synchro complète (reset: true). Le téléphone redemande tant que
+     * has_more est vrai, puis garde next_cursor pour la prochaine fois.
+     */
+    public function changes(Request $request): JsonResponse
+    {
+        $validator = Validator::make($request->query(), [
+            'cursor' => 'nullable|string|max:2000',
+            'limit' => 'nullable|integer|min:1|max:' . SyncChangesService::MAX_LIMIT,
+        ]);
+        if ($validator->fails()) {
+            return response()->json(['success' => false, 'message' => 'Erreur de validation', 'errors' => $validator->errors()], 422);
+        }
+
+        try {
+            $page = SyncChangesService::page(
+                Auth::user(),
+                $request->query('cursor'),
+                (int) $request->query('limit', SyncChangesService::DEFAULT_LIMIT),
+            );
+        } catch (\InvalidArgumentException $e) {
+            return response()->json([
+                'success' => false,
+                'code' => 'INVALID_CURSOR',
+                'message' => 'Curseur de synchronisation invalide : recommencer sans curseur',
+            ], 422);
+        }
+
+        return response()->json(['success' => true, 'data' => $page]);
+    }
+
+    /**
+     * GET /api/sync/stock — stock restant de tous les articles simples et de
+     * toutes les variations non archivées du compte, sans le reste des
+     * fiches : pour remettre la base locale à niveau. Même permission que la
+     * liste des articles (stock.view).
+     */
+    public function stock(): JsonResponse
+    {
+        if (Auth::user()->cannot(Permissions::STOCK_VIEW)) {
+            return response()->json(['success' => false, 'message' => 'Non autorisé'], 403);
+        }
+
+        $accountId = Auth::user()->accountId();
+        $asOf = Carbon::now('UTC')->toIso8601ZuluString();
+
+        return response()->json([
+            'success' => true,
+            'data' => [
+                'as_of' => $asOf,
+                'items' => array_merge(
+                    StockSnapshot::forArticles(null, $accountId),
+                    StockSnapshot::forVariations(null, $accountId),
+                ),
+            ],
+        ]);
     }
 }
