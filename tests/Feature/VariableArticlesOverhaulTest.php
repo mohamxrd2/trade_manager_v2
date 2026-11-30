@@ -15,6 +15,8 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
+require_once __DIR__ . '/../Support/sync-tombstones-schema.php';
+
 /*
 |--------------------------------------------------------------------------
 | Schéma minimal, compatible SQLite (la suite tourne en sqlite :memory:,
@@ -254,6 +256,7 @@ beforeEach(function () {
     config(['database.connections.sqlite.database' => ':memory:']);
     DB::purge('sqlite');
     createVariableArticlesSchema();
+    createSyncTombstonesTestTable();
 });
 
 function makeVariationsTestUser(): User

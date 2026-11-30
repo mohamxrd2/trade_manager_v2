@@ -12,6 +12,8 @@ use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 
+require_once __DIR__ . '/../Support/sync-tombstones-schema.php';
+
 /*
 | Codes-barres — schéma minimal SANS la colonne barcode, puis la VRAIE
 | migration (up) par-dessus : compatible SQLite ET PostgreSQL
@@ -104,6 +106,7 @@ function barcodeMigration(): object
 
 beforeEach(function () {
     createBarcodeTestSchema();
+    createSyncTombstonesTestTable();
     $this->withHeader('Accept-Language', 'fr');
 });
 

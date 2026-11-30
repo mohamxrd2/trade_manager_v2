@@ -15,6 +15,8 @@ use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
 
+require_once __DIR__ . '/../Support/sync-tombstones-schema.php';
+
 /*
 | Images (MediaService / POST /api/media) — schéma minimal, compatible
 | SQLite ET Postgres (DB_CONNECTION=pgsql DB_DATABASE=waelly_test).
@@ -144,6 +146,7 @@ function createMediaTestSchema(): void
 
 beforeEach(function () {
     createMediaTestSchema();
+    createSyncTombstonesTestTable();
     Storage::fake('media');
     $this->withHeader('Accept-Language', 'fr');
 });

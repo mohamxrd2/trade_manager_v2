@@ -54,6 +54,11 @@ class AppServiceProvider extends ServiceProvider
     {
         Variation::observe(VariationObserver::class);
 
+        // Suppressions transmises à l'app mobile (étape D3, table sync_tombstones).
+        foreach ([\App\Models\Article::class, Variation::class, \App\Models\Client::class, \App\Models\User::class] as $model) {
+            $model::observe(\App\Observers\SyncTombstoneObserver::class);
+        }
+
         $this->guardStagingDatabase();
         $this->guardDestructiveCommandsOutsideLocal();
         $this->registerPermissionGate();
