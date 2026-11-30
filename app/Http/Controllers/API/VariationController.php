@@ -204,7 +204,8 @@ class VariationController extends Controller
                     'name' => trim($request->name),
                     'quantity' => $request->quantity,
                     'price' => $request->price,
-                    'cost_price' => $request->cost_price,
+                    // Prix d'achat : seulement avec stock.costs (sinon ignoré).
+                    'cost_price' => Variation::viewerSeesCosts() ? $request->cost_price : null,
                     'image' => $request->image,
                     'barcode' => $barcode,
                 ]);
@@ -309,8 +310,14 @@ class VariationController extends Controller
                 'name' => trim($request->name),
                 'quantity' => $request->quantity,
                 'price' => $request->price,
-                'cost_price' => $request->cost_price,
             ];
+
+            // Prix d'achat : modifié seulement s'il est ENVOYÉ et avec stock.costs.
+            // Une modification sans ce champ (le web n'en envoie jamais, un
+            // caissier n'y a pas droit) ne l'efface plus.
+            if ($request->exists('cost_price') && Variation::viewerSeesCosts()) {
+                $updateData['cost_price'] = $request->cost_price;
+            }
 
             // Comme pour l'article : la photo n'est touchée que si « image » est envoyée.
             if ($request->exists('image')) {

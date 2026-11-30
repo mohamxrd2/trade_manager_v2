@@ -203,7 +203,8 @@ class ArticleController extends Controller
                             'name' => trim($variationData['name']),
                             'quantity' => $variationData['quantity'],
                             'price' => $variationData['price'],
-                            'cost_price' => $variationData['cost_price'] ?? null,
+                            // Prix d'achat : seulement avec stock.costs (sinon ignoré).
+                            'cost_price' => Variation::viewerSeesCosts() ? ($variationData['cost_price'] ?? null) : null,
                             'barcode' => $variationBarcodes[$index] ?? null,
                         ]);
                         if ($media = $mediaService->claim($variationData['image_media_id'] ?? null, CurrentAccount::id(), 'variation')) {
