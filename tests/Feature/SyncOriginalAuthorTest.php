@@ -112,7 +112,7 @@ test('auteur d’un AUTRE compte : ignoré, la vente est au nom de l’utilisate
     expect(Operation::find($result['id'])->created_by_user_id)->toBe($owner->id);
 });
 
-test('auteur du même compte qui n’a plus la permission : au nom de l’utilisateur du jeton', function () {
+test('vendeur qui a perdu la permission depuis : reste l’auteur, vente acceptée « à valider » (permission retirée)', function () {
     $owner = authorOwner();
     $cashier = authorMember($owner);
     MemberPermission::create(['user_id' => $cashier->id, 'permission' => 'sales.create', 'granted' => false]);
@@ -121,7 +121,75 @@ test('auteur du même compte qui n’a plus la permission : au nom de l’utilis
     $result = $this->actingAs($owner)->postJson('/api/sync/operations', ['items' => [authorSale($article, $cashier->id)]])
         ->assertOk()->json('data.results.0');
 
-    expect(Operation::find($result['id'])->created_by_user_id)->toBe($owner->id);
+    expect($result['status'])->toBe('pending_review');
+    expect($result['review_reason'])->toBe('seller_permission_revoked');
+    $operation = Operation::find($result['id']);
+    expect($operation->created_by_user_id)->toBe($cashier->id);
+    expect($operation->review_status)->toBe(Operation::REVIEW_PENDING);
+});
+
+test('vendeur suspendu depuis : reste l’auteur, vente acceptée « à valider » (vendeur suspendu)', function () {
+    $owner = authorOwner();
+    $cashier = authorMember($owner);
+    $cashier->forceFill(['status' => 'suspended'])->save();
+    $article = authorArticle($owner);
+
+    $result = $this->actingAs($owner)->postJson('/api/sync/operations', ['items' => [authorSale($article, $cashier->id)]])
+        ->assertOk()->json('data.results.0');
+
+    expect($result['status'])->toBe('pending_review');
+    expect($result['review_reason'])->toBe('seller_suspended');
+    expect(Operation::find($result['id'])->created_by_user_id)->toBe($cashier->id);
+});
+
+test('suspendu ET sans permission : une seule raison, « vendeur suspendu »', function () {
+    $owner = authorOwner();
+    $cashier = authorMember($owner);
+    $cashier->forceFill(['status' => 'suspended'])->save();
+    MemberPermission::create(['user_id' => $cashier->id, 'permission' => 'sales.create', 'granted' => false]);
+    $article = authorArticle($owner);
+
+    $result = $this->actingAs($owner)->postJson('/api/sync/operations', ['items' => [authorSale($article, $cashier->id)]])
+        ->assertOk()->json('data.results.0');
+
+    expect($result['review_reason'])->toBe('seller_suspended');
+});
+
+test('vendeur sans permission ET vente de plus de 7 jours : les deux raisons', function () {
+    $owner = authorOwner();
+    $cashier = authorMember($owner);
+    MemberPermission::create(['user_id' => $cashier->id, 'permission' => 'sales.create', 'granted' => false]);
+    $article = authorArticle($owner);
+    $item = authorSale($article, $cashier->id);
+    $item['data']['occurred_at'] = '2026-11-20T08:00:00Z';
+
+    $result = $this->actingAs($owner)->postJson('/api/sync/operations', ['items' => [$item]])->assertOk()->json('data.results.0');
+
+    expect(explode(',', $result['review_reason']))->toEqualCanonicalizing(['too_old', 'seller_permission_revoked']);
+});
+
+test('vendeur actif avec la permission : vente normale, rien « à valider »', function () {
+    $owner = authorOwner();
+    $cashier = authorMember($owner);
+    $article = authorArticle($owner);
+
+    $result = $this->actingAs($owner)->postJson('/api/sync/operations', ['items' => [authorSale($article, $cashier->id)]])
+        ->assertOk()->json('data.results.0');
+
+    expect($result['status'])->toBe('created');
+    expect(Operation::find($result['id'])->review_status)->toBeNull();
+});
+
+test('l’expéditeur doit toujours avoir le droit : un membre suspendu ne peut pas synchroniser', function () {
+    $owner = authorOwner();
+    $cashier = authorMember($owner);
+    $sender = authorMember($owner);
+    $sender->forceFill(['status' => 'suspended'])->save();
+    $article = authorArticle($owner);
+
+    $this->actingAs($sender)->postJson('/api/sync/operations', ['items' => [authorSale($article, $cashier->id)]])
+        ->assertStatus(403);
+    expect(Operation::count())->toBe(0);
 });
 
 test('auteur inconnu ou mal formé : au nom de l’utilisateur du jeton, jamais d’erreur', function (string $authorId) {

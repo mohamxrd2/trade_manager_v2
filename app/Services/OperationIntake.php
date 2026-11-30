@@ -34,33 +34,46 @@ class OperationIntake
     /** Code provisoire d'un ticket hors ligne : « H-<appareil>-0007 » (décision 2). */
     public const OFFLINE_CODE_PATTERN = '/^H-[A-Z0-9]{1,16}-\d{1,8}$/i';
 
+    /** Raisons « à valider » liées au vendeur d'origine (voir resolveAuthor). */
+    public const REVIEW_SELLER_SUSPENDED = 'seller_suspended';
+    public const REVIEW_SELLER_PERMISSION_REVOKED = 'seller_permission_revoked';
+
     /**
      * Auteur enregistré (`created_by_user_id`) d'une opération reçue par la
-     * synchro. Par défaut : l'utilisateur du jeton. Une opération faite hors
-     * ligne peut être envoyée plus tard par un AUTRE utilisateur du même compte
-     * (appareil déconnecté, session expirée, puis reconnexion d'un collègue
-     * sur le téléphone) : l'auteur d'origine est alors gardé — sa caisse du
-     * jour, ses ventes, ses droits « voir mes ventes » — à condition qu'il
-     * appartienne au MÊME compte et ait toujours la permission de ce type
-     * d'opération. Sinon, l'utilisateur du jeton (jamais un utilisateur d'un
-     * autre compte).
+     * synchro, et raison « à valider » éventuelle.
+     *
+     * Une opération faite hors ligne peut être envoyée plus tard par un AUTRE
+     * utilisateur du même compte (appareil déconnecté, session expirée, puis
+     * reconnexion d'un collègue). Le vendeur d'origine est TOUJOURS gardé s'il
+     * appartient au même compte — c'est lui qui a encaissé (sa caisse du jour,
+     * ses ventes) —, même s'il a été suspendu ou a perdu la permission
+     * depuis. Ses permissions au moment de la vente ne sont pas connues du
+     * serveur : dans ces deux cas l'opération est acceptée et marquée « à
+     * valider » (vendeur suspendu / permission retirée), pour que le
+     * propriétaire décide. Auteur inconnu ou d'un autre compte : l'utilisateur
+     * du jeton. L'expéditeur, lui, doit toujours avoir le droit (vérifié avant).
+     *
+     * @return array{0: ?string, 1: ?string} [auteur, raison « à valider »]
      */
-    private static function resolveAuthor(?string $authorId, ?string $requiredPermission): ?string
+    private static function resolveAuthor(?string $authorId, ?string $requiredPermission): array
     {
         $actorId = CurrentAccount::actorId();
         if ($authorId === null || $authorId === $actorId || ! Str::isUuid($authorId)) {
-            return $actorId;
+            return [$actorId, null];
         }
 
         $author = User::find($authorId);
         if (! $author || $author->accountId() !== CurrentAccount::id()) {
-            return $actorId;
+            return [$actorId, null];
+        }
+        if ($author->isMember() && $author->status === 'suspended') {
+            return [$author->id, self::REVIEW_SELLER_SUSPENDED];
         }
         if ($requiredPermission && $author->cannot($requiredPermission)) {
-            return $actorId;
+            return [$author->id, self::REVIEW_SELLER_PERMISSION_REVOKED];
         }
 
-        return $author->id;
+        return [$author->id, null];
     }
 
     /**
@@ -193,8 +206,8 @@ class OperationIntake
             }, $input['lines']);
 
             try {
-                $createdBy = self::resolveAuthor($authorId, $requiredPermission);
-                $operation = DB::transaction(function () use ($input, $type, $lines, $idempotencyKey, $offline, $offlineCode, $operationId, $createdBy) {
+                [$createdBy, $sellerReview] = self::resolveAuthor($authorId, $requiredPermission);
+                $operation = DB::transaction(function () use ($input, $type, $lines, $idempotencyKey, $offline, $offlineCode, $operationId, $createdBy, $sellerReview) {
                     return OperationService::create([
                         'user_id' => CurrentAccount::id(),
                         'created_by_user_id' => $createdBy,
@@ -208,6 +221,7 @@ class OperationIntake
                         'id' => $operationId,
                         'offline' => $offline,
                         'offline_code' => $offlineCode,
+                        'review_reasons' => $sellerReview ? [$sellerReview] : [],
                         'lines' => $lines,
                     ]);
                 });

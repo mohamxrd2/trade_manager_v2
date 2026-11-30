@@ -46,6 +46,7 @@ class OperationService
      *   id?: ?string,
      *   offline?: bool,
      *   offline_code?: ?string,
+     *   review_reasons?: array<int, string>,
      *   lines: array<int, array<string, mixed>>,
      * } $data
      *
@@ -81,6 +82,8 @@ class OperationService
         if ($offline) {
             [$occurredAt, $offlineAttributes, $reviewReasons] = self::boundOfflineDate($occurredAt);
             $offlineAttributes['offline_code'] = $data['offline_code'] ?? null;
+            // Raisons venues de l'appelant (ex. vendeur suspendu depuis la vente).
+            $reviewReasons = array_merge($reviewReasons, $data['review_reasons'] ?? []);
         }
 
         // payment_method obligatoire pour une vente : imposé par le VALIDATEUR
