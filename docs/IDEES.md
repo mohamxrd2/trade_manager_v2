@@ -3,6 +3,23 @@
 Pistes notées en cours de route, non planifiées. Chacune sera décidée et
 cadrée avant d'être commencée.
 
+## Avant la bêta
+
+### Donner une opération aux anciennes transactions (production)
+
+En production, 1 808 transactions d'avant le 26/10/2026 n'ont pas d'opération
+(`operation_id` nul). Pour elles, web et app ne peuvent ni les supprimer (les
+deux appellent `DELETE /operations/{id}` → 404), ni réimprimer le ticket, ni
+les retrouver par code de vente. Affichage, détail, analyses et export
+fonctionnent déjà.
+
+- Lancer `php artisan operations:backfill --force` en production, **depuis
+  l'hébergeur** (jamais depuis un poste local : CLAUDE.md, règle 5).
+- Avant : sauvegarde Neon, puis `php artisan operations:backfill` sans
+  `--force` (dry-run, tout est annulé à la fin) et vérifier son rapport.
+- Pas de changement de code : la commande existe et est idempotente (ne traite
+  que `operation_id IS NULL`).
+
 ## Prix d'achat et marge
 
 Saisie du prix d'achat sur le web et l'app, marge par produit et bénéfice réel
