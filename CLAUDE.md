@@ -29,6 +29,18 @@ pour que cela ne se reproduise jamais.
    `migrate:fresh`, `db:wipe`, `db:seed`. Ne jamais écrire dans une base distante depuis
    ce poste.
 
+## Serveur local
+
+`PHP_CLI_SERVER_WORKERS=4 php artisan serve --host 0.0.0.0 --port 8000 --no-reload`
+
+- **4 travailleurs** : un seul processus PHP sert une requête à la fois ; pendant une campagne de
+  tests de bout en bout, les requêtes s'empilaient et des tests échouaient (« Failed to fetch »,
+  2026-12-09) sans défaut du code.
+- **`--no-reload` est obligatoire** : sans lui, Laravel ignore `PHP_CLI_SERVER_WORKERS` et démarre
+  un seul travailleur (`ServeCommand::initialize`). Conséquence : une modification de `.env` exige
+  de relancer le serveur à la main.
+- `--host 0.0.0.0` : joignable depuis un téléphone ou un simulateur du réseau local.
+
 ## Tests
 
 - SQLite : `php artisan test`
