@@ -871,7 +871,7 @@ test('jeton Bearer mal formé → 401 TOKEN_EXPIRED, jamais 500', function (stri
     'très long' => [str_repeat('x', 5000).'|'.str_repeat('y', 5000)],
 ]);
 
-test('nouvel appareil : une notification (propriétaire → Appareils connectés, membre → équipe) ; même appareil reconnecté : aucune', function () {
+test('nouvel appareil : une notification (propriétaire → Appareils connectés, membre → sa fiche) ; même appareil reconnecté : aucune', function () {
     $owner = mtOwner('N');
     $device = mtDevice($owner->email, 'Password123!', ['device_name' => 'iPhone de Awa']);
     $this->postJson('/api/auth/token', $device)->assertCreated();
@@ -887,5 +887,5 @@ test('nouvel appareil : une notification (propriétaire → Appareils connectés
     $member = mtMember($owner);
     mtFresh();
     $this->postJson('/api/auth/token', mtDevice($member->username, '123456'))->assertCreated();
-    expect(\App\Models\Notification::where('user_id', $owner->id)->where('title', 'Nouvel appareil connecté')->latest('id')->first()->action_url)->toBe('/team');
+    expect(\App\Models\Notification::where('user_id', $owner->id)->where('title', 'Nouvel appareil connecté')->where('message', 'like', '%Membre%')->first()->action_url)->toBe("/team/{$member->id}/edit");
 });

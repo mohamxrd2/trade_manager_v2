@@ -58,7 +58,8 @@ class NotificationService
     /**
      * Nouvel appareil connecté à l'application mobile (§10) : propriétaire et
      * managers. Lien vers « Appareils connectés » quand c'est un appareil du
-     * propriétaire (il peut l'y déconnecter), sinon vers l'équipe.
+     * propriétaire (il peut l'y déconnecter), sinon vers la fiche de CE membre
+     * (Modifier un membre : accès, nouveau code, suspension).
      */
     public static function notifyNewDevice(\App\Models\User $user, string $deviceName): void
     {
@@ -69,7 +70,7 @@ class NotificationService
             'title' => 'Nouvel appareil connecté',
             'message' => "{$name} s'est connecté(e) à l'application sur « {$deviceName} ».",
             'read' => false,
-            'action_url' => $user->isMember() ? '/team' : '/settings?section=devices',
+            'action_url' => $user->isMember() ? "/team/{$user->id}/edit" : '/settings?section=devices',
             'audience' => Notification::AUDIENCE_MANAGERS,
         ]);
     }
