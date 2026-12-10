@@ -467,3 +467,37 @@ test('q de plus de 100 caractères est refusé (422)', function () {
 
     $response->assertStatus(422);
 });
+
+test('group=operation pagine par opération : total = opérations, toutes les lignes d\'une opération sur la même page', function () {
+    $user = makeSearchTestUser();
+    // 3 opérations : une vente de 3 articles (la plus récente), une de 2, une dépense seule.
+    $ops = [(string) Str::uuid(), (string) Str::uuid()];
+    foreach ([[$ops[0], 3, '2026-12-10 10:00:00'], [$ops[1], 2, '2026-12-09 10:00:00']] as [$op, $lines, $at]) {
+        foreach (range(1, $lines) as $i) {
+            $t = Transaction::create(['user_id' => $user->id, 'operation_id' => $op, 'type' => 'sale', 'name' => "Article {$i}", 'amount' => 1000]);
+            $t->created_at = $at;
+            $t->save();
+        }
+    }
+    $single = Transaction::create(['user_id' => $user->id, 'type' => 'expense', 'name' => 'Loyer', 'amount' => 500]);
+    $single->created_at = '2026-12-08 10:00:00';
+    $single->save();
+
+    $page1 = $this->actingAs($user)->getJson('/api/transactions?group=operation&page=1&per_page=2');
+    $page1->assertStatus(200);
+    expect($page1->json('meta.total'))->toBe(3);
+    expect($page1->json('meta.total_pages'))->toBe(2);
+    expect($page1->json('data'))->toHaveCount(5);
+    expect(collect($page1->json('data'))->pluck('operation_id')->unique()->values()->all())->toBe($ops);
+
+    $page2 = $this->actingAs($user)->getJson('/api/transactions?group=operation&page=2&per_page=2');
+    expect($page2->json('data'))->toHaveCount(1);
+    expect($page2->json('data.0.id'))->toBe($single->id);
+
+    // Sans group : comportement historique (pagination par ligne).
+    $byLine = $this->actingAs($user)->getJson('/api/transactions?page=1&per_page=2');
+    expect($byLine->json('meta.total'))->toBe(6);
+    expect($byLine->json('data'))->toHaveCount(2);
+
+    $this->actingAs($user)->getJson('/api/transactions?group=line')->assertStatus(422);
+});

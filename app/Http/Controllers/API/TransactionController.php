@@ -160,6 +160,10 @@ class TransactionController extends Controller
             'page' => 'nullable|integer|min:1',
             'per_page' => 'nullable|integer|min:1|max:100',
             'created_by' => 'nullable|string',
+            // group=operation : la page compte des OPÉRATIONS (une vente de
+            // 3 articles = 1), pas des lignes — voir plus bas. Ajout pur : sans
+            // ce paramètre, comportement historique inchangé.
+            'group' => 'nullable|in:operation',
         ]);
 
         if ($validator->fails()) {
@@ -260,14 +264,47 @@ class TransactionController extends Controller
                 $query->orderBy('created_at', 'desc');
             }
 
-            $total = (clone $query)->count();
-
             $paginationRequested = $request->filled('page') || $request->filled('per_page');
-            if ($paginationRequested) {
+            $groupByOperation = $request->input('group') === 'operation';
+
+            if ($groupByOperation) {
+                // Pagination PAR OPÉRATION (Portefeuille, web et app) : les
+                // écrans regroupent les lignes d'une même opération en UNE
+                // ligne de liste. Paginer par ligne faisait afficher
+                // « 10 opération(s) affichée(s) » pour 5 lignes visibles, et
+                // coupait une opération entre deux pages. Ordre des opérations
+                // = ordre de leur première ligne (même tri que ci-dessus) ;
+                // une ligne sans operation_id reste sa propre opération.
+                $keys = [];
+                foreach ((clone $query)->setEagerLoads([])->toBase()->select(['transactions.id', 'transactions.operation_id'])->cursor() as $row) {
+                    $keys[$row->operation_id ?? $row->id] = true;
+                }
+                $keys = array_keys($keys);
+                $total = count($keys);
+                if ($paginationRequested) {
+                    $page = max(1, (int) $request->input('page', 1));
+                    $perPage = max(1, (int) $request->input('per_page', 20));
+                } else {
+                    $page = 1;
+                    $perPage = max($total, 1);
+                }
+                $pageKeys = array_slice($keys, ($page - 1) * $perPage, $perPage);
+                $rank = array_flip($pageKeys);
+                $transactions = $pageKeys === []
+                    ? collect()
+                    : $query->where(function ($q) use ($pageKeys) {
+                        $q->whereIn('operation_id', $pageKeys)
+                            ->orWhere(fn ($q2) => $q2->whereNull('operation_id')->whereIn('id', $pageKeys));
+                    })->get()
+                        ->sortBy(fn (Transaction $t) => $rank[$t->operation_id ?? $t->id])
+                        ->values();
+            } elseif ($paginationRequested) {
+                $total = (clone $query)->count();
                 $page = max(1, (int) $request->input('page', 1));
                 $perPage = max(1, (int) $request->input('per_page', 20));
                 $transactions = $query->forPage($page, $perPage)->get();
             } else {
+                $total = (clone $query)->count();
                 $transactions = $query->get();
                 $page = 1;
                 $perPage = max($total, 1);
