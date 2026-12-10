@@ -202,6 +202,8 @@ function createMobileTokenTestSchema(): void
         $table->boolean('read')->default(false);
         $table->uuid('article_id')->nullable();
         $table->string('action_url')->nullable();
+        // 2026_11_29_100300_add_audience_to_notifications_table
+        $table->string('audience', 20)->nullable();
         $table->timestamps();
     });
 
@@ -868,3 +870,22 @@ test('jeton Bearer mal formé → 401 TOKEN_EXPIRED, jamais 500', function (stri
     'caractères spéciaux' => ["é'\";--|%00<script>"],
     'très long' => [str_repeat('x', 5000).'|'.str_repeat('y', 5000)],
 ]);
+
+test('nouvel appareil : une notification (propriétaire → Appareils connectés, membre → équipe) ; même appareil reconnecté : aucune', function () {
+    $owner = mtOwner('N');
+    $device = mtDevice($owner->email, 'Password123!', ['device_name' => 'iPhone de Awa']);
+    $this->postJson('/api/auth/token', $device)->assertCreated();
+    mtFresh();
+    $this->postJson('/api/auth/token', $device)->assertCreated(); // même téléphone
+
+    $titles = \App\Models\Notification::where('user_id', $owner->id)->where('title', 'Nouvel appareil connecté')->get();
+    expect($titles)->toHaveCount(1);
+    expect($titles[0]->action_url)->toBe('/settings?section=devices');
+    expect($titles[0]->message)->toContain('iPhone de Awa');
+    expect($titles[0]->audience)->toBe(\App\Models\Notification::AUDIENCE_MANAGERS);
+
+    $member = mtMember($owner);
+    mtFresh();
+    $this->postJson('/api/auth/token', mtDevice($member->username, '123456'))->assertCreated();
+    expect(\App\Models\Notification::where('user_id', $owner->id)->where('title', 'Nouvel appareil connecté')->latest('id')->first()->action_url)->toBe('/team');
+});

@@ -38,6 +38,43 @@ class NotificationService
     }
 
     /**
+     * Vente reçue « à valider » (MOBILE-DECISIONS §4 : plus de 7 jours hors
+     * ligne, prix ou article modifiés…) : propriétaire et managers, lien vers
+     * « Ventes à valider ».
+     */
+    public static function notifyReviewPending(\App\Models\Operation $operation): void
+    {
+        Notification::create([
+            'user_id' => $operation->user_id,
+            'type' => 'warning',
+            'title' => 'Vente à valider',
+            'message' => "Vente {$operation->code} reçue après une période hors ligne : à vérifier puis valider ou annuler.",
+            'read' => false,
+            'action_url' => '/wallet/review',
+            'audience' => Notification::AUDIENCE_MANAGERS,
+        ]);
+    }
+
+    /**
+     * Nouvel appareil connecté à l'application mobile (§10) : propriétaire et
+     * managers. Lien vers « Appareils connectés » quand c'est un appareil du
+     * propriétaire (il peut l'y déconnecter), sinon vers l'équipe.
+     */
+    public static function notifyNewDevice(\App\Models\User $user, string $deviceName): void
+    {
+        $name = trim("{$user->first_name} {$user->last_name}") ?: $user->username;
+        Notification::create([
+            'user_id' => $user->accountId(),
+            'type' => 'info',
+            'title' => 'Nouvel appareil connecté',
+            'message' => "{$name} s'est connecté(e) à l'application sur « {$deviceName} ».",
+            'read' => false,
+            'action_url' => $user->isMember() ? '/team' : '/settings?section=devices',
+            'audience' => Notification::AUDIENCE_MANAGERS,
+        ]);
+    }
+
+    /**
      * Vérifie si un article est passé en stock faible et crée une notification si nécessaire
      */
     public static function checkLowStock(Article $article): void
