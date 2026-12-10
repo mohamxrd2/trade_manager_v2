@@ -245,3 +245,19 @@ test('vente hors ligne : ses lignes sont datées du jour réel de la vente (Port
     ])->assertStatus(201)->json('data');
     expect(Transaction::where('operation_id', $web['id'])->sole()->created_at->toIso8601ZuluString())->toBe('2026-12-01T10:00:00Z');
 });
+
+test('vente « à valider » : notification au propriétaire et aux managers, lien vers « Ventes à valider »', function () {
+    $owner = reviewOwner();
+    $manager = reviewManager($owner);
+    $article = reviewArticle($owner, 5);
+    reviewSync($this, $owner, $article, 1, '2026-11-20T09:00:00Z');   // plus de 7 jours : à valider
+    reviewSync($this, $owner, $article, 1, '2026-12-01T09:00:00Z');   // récente : rien
+
+    $mine = $this->actingAs($owner)->getJson('/api/notifications')->assertOk()->json('data.notifications');
+    $review = collect($mine)->where('title', 'Vente à valider')->values();
+    expect($review)->toHaveCount(1);
+    expect($review[0]['action_url'])->toBe('/wallet/review');
+
+    $seen = $this->actingAs($manager)->getJson('/api/notifications')->assertOk()->json('data.notifications');
+    expect(collect($seen)->where('title', 'Vente à valider'))->toHaveCount(1);
+});

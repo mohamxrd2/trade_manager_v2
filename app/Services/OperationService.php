@@ -217,6 +217,10 @@ class OperationService
             NotificationService::notifyStockConflict($operation, array_values($shortfalls));
         }
 
+        if ($operation->review_status === Operation::REVIEW_PENDING) {
+            NotificationService::notifyReviewPending($operation);
+        }
+
         return $operation->setRelation('transactions', $createdTransactions);
     }
 

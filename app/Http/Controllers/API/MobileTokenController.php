@@ -8,6 +8,7 @@ use App\Models\ActivityLog;
 use App\Models\PersonalAccessToken;
 use App\Models\User;
 use App\Services\AuthUserPayload;
+use App\Services\NotificationService;
 use App\Services\VerificationCodes;
 use App\Support\SessionRevoker;
 use App\Support\TokenRevocations;
@@ -88,12 +89,13 @@ class MobileTokenController extends Controller
             ], 403);
         }
 
-        [$newToken, $revoked] = DB::transaction(function () use ($user, $request) {
+        [$newToken, $revoked, $newDevice] = DB::transaction(function () use ($user, $request) {
             // Verrou sur l'utilisateur : deux connexions simultanées ne
             // peuvent pas dépasser ensemble la limite d'appareils.
             User::whereKey($user->id)->lockForUpdate()->first();
 
             // Même appareil : son ancien jeton est remplacé (pas compté deux fois).
+            $known = $this->tokensOf($user)->where('device_id', $request->input('device_id'))->exists();
             $this->tokensOf($user)->where('device_id', $request->input('device_id'))->delete();
 
             $revoked = $this->revokeLeastRecentlyUsedBeyondLimit($user, (int) config('mobile.max_devices') - 1);
@@ -106,8 +108,13 @@ class MobileTokenController extends Controller
                 'last_ip' => $request->ip(),
             ]);
 
-            return [$newToken, $revoked];
+            return [$newToken, $revoked, ! $known];
         });
+
+        // Appareil jamais vu pour cet utilisateur (une reconnexion du même téléphone ne compte pas).
+        if ($newDevice) {
+            NotificationService::notifyNewDevice($user, (string) $request->input('device_name'));
+        }
 
         $user->forceFill(['last_login_at' => now()])->save();
 
