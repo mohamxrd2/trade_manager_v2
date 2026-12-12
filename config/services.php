@@ -39,6 +39,10 @@ return [
         'client_id' => env('GOOGLE_CLIENT_ID'),
         'client_secret' => env('GOOGLE_CLIENT_SECRET'),
         'redirect' => env('GOOGLE_REDIRECT_URL'),
+        // App mobile (POST /api/auth/token/google) : identifiants clients
+        // Android et iOS acceptés comme audience de l'ID token, en plus de
+        // client_id (web, utilisé comme serverClientId par l'app). Séparés par des virgules.
+        'mobile_client_ids' => array_values(array_filter(array_map('trim', explode(',', (string) env('GOOGLE_MOBILE_CLIENT_IDS', ''))))),
     ],
 
     'facebook' => [

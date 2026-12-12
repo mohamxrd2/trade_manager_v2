@@ -4,13 +4,12 @@ namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
 use App\Models\User;
+use App\Services\SocialAccounts;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
-use Illuminate\Support\Str;
 use Laravel\Socialite\Facades\Socialite;
 
 class SocialAuthController extends Controller
@@ -87,7 +86,7 @@ class SocialAuthController extends Controller
 
             return redirect($frontendUrl . '/auth/callback');
         } catch (\Exception $e) {
-            if ($e->getMessage() === 'member_social_login_blocked') {
+            if ($e->getMessage() === SocialAccounts::MEMBER_BLOCKED) {
                 return redirect($frontendUrl . '/login?error=member_social_login_blocked');
             }
 
@@ -148,7 +147,7 @@ class SocialAuthController extends Controller
                 'data' => ['user' => $user],
             ]);
         } catch (\Throwable $e) {
-            if ($e->getMessage() === 'member_social_login_blocked') {
+            if ($e->getMessage() === SocialAccounts::MEMBER_BLOCKED) {
                 return response()->json([
                     'success' => false,
                     'message' => 'Les comptes membres d\'une équipe ne peuvent pas se connecter via Google ou Facebook. Utilisez votre identifiant et votre code.',
@@ -177,71 +176,19 @@ class SocialAuthController extends Controller
             throw new \RuntimeException('email_not_shared');
         }
 
-        $user = User::where('email', $socialUser->getEmail())->first();
-
-        // Un membre se connecte UNIQUEMENT via identifiant+code (voir
-        // AuthController::login()) — jamais via Google/Facebook, même si son
-        // email (optionnel) correspond par coïncidence à un compte social.
-        if ($user && $user->isMember()) {
-            throw new \RuntimeException('member_social_login_blocked');
-        }
-
-        if ($user) {
-            // Lier le compte au provider s'il n'était pas déjà lié
-            if (!$user->provider_id) {
-                $user->update([
-                    'provider' => $provider,
-                    'provider_id' => $socialUser->getId(),
-                ]);
-            }
-        } else {
-            $user = $this->createUserFromSocialData($socialUser, $provider);
-        }
+        // Même règles que l'app mobile (SocialAccounts) : compte relié ou créé,
+        // membre d'une équipe refusé (identifiant + code uniquement).
+        $user = SocialAccounts::resolve(
+            $provider,
+            (string) $socialUser->getId(),
+            $socialUser->getEmail(),
+            $socialUser->getName(),
+            $socialUser->getAvatar(),
+        );
 
         // Connexion via la session (même guard que AuthController::login)
         Auth::guard('web')->login($user);
         $request->session()->regenerate();
-
-        return $user;
-    }
-
-    /**
-     * Create user from social data
-     */
-    private function createUserFromSocialData($socialUser, string $provider): User
-    {
-        $name = $socialUser->getName();
-        $nameParts = explode(' ', $name, 2);
-        $firstName = $nameParts[0] ?? 'User';
-        $lastName = $nameParts[1] ?? 'Social';
-
-        // Générer un username unique
-        $baseUsername = Str::slug($firstName . '_' . $lastName);
-        $username = $baseUsername;
-        $counter = 1;
-        
-        while (User::where('username', $username)->exists()) {
-            $username = $baseUsername . '_' . $counter;
-            $counter++;
-        }
-
-        // Générer un mot de passe aléatoire
-        $randomPassword = Str::random(16);
-
-        $user = User::create([
-            'first_name' => $firstName,
-            'last_name' => $lastName,
-            'username' => $username,
-            'email' => $socialUser->getEmail(),
-            'password' => Hash::make($randomPassword),
-            'company_share' => 100.00,
-            'profile_image' => $socialUser->getAvatar(),
-            'provider' => $provider,
-            'provider_id' => $socialUser->getId(),
-        ]);
-
-        // L'email est déjà vérifié par le provider (Google/Facebook).
-        $user->forceFill(['email_verified_at' => now()])->save();
 
         return $user;
     }
