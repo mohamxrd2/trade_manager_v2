@@ -15,12 +15,16 @@ use Illuminate\Support\Str;
  * - membre d'une équipe → refusé (un membre se connecte uniquement par
  *   identifiant + code), exception 'member_social_login_blocked' ;
  * - sinon → nouveau compte propriétaire, e-mail vérifié (le fournisseur l'a vérifié).
+ *
+ * $emailVerified (app mobile : `email_verified` de l'ID token Google) :
+ * true → le compte est aussi marqué vérifié s'il ne l'était pas ; false →
+ * nouveau compte NON vérifié (un code sera envoyé). null (web) : comme avant.
  */
 final class SocialAccounts
 {
     public const MEMBER_BLOCKED = 'member_social_login_blocked';
 
-    public static function resolve(string $provider, string $providerId, string $email, ?string $name, ?string $avatar): User
+    public static function resolve(string $provider, string $providerId, string $email, ?string $name, ?string $avatar, ?bool $emailVerified = null): User
     {
         $user = User::where('email', $email)->first();
 
@@ -29,20 +33,25 @@ final class SocialAccounts
         }
 
         if ($user) {
-            if (! $user->provider_id) {
+            // E-mail non garanti par le fournisseur : jamais de rattachement
+            // (le code envoyé à l'adresse prouvera qu'elle est à la personne).
+            if (! $user->provider_id && $emailVerified !== false) {
                 $user->update([
                     'provider' => $provider,
                     'provider_id' => $providerId,
                 ]);
             }
+            if ($emailVerified === true && ! $user->email_verified_at) {
+                $user->forceFill(['email_verified_at' => now()])->save();
+            }
 
             return $user;
         }
 
-        return self::create($provider, $providerId, $email, $name, $avatar);
+        return self::create($provider, $providerId, $email, $name, $avatar, $emailVerified !== false);
     }
 
-    private static function create(string $provider, string $providerId, string $email, ?string $name, ?string $avatar): User
+    private static function create(string $provider, string $providerId, string $email, ?string $name, ?string $avatar, bool $verified): User
     {
         $nameParts = explode(' ', (string) $name, 2);
         $firstName = $nameParts[0] ?: 'User';
@@ -72,7 +81,9 @@ final class SocialAccounts
         ]);
 
         // L'email est déjà vérifié par le provider (Google/Facebook).
-        $user->forceFill(['email_verified_at' => now()])->save();
+        if ($verified) {
+            $user->forceFill(['email_verified_at' => now()])->save();
+        }
 
         return $user;
     }

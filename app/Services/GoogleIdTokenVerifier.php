@@ -17,10 +17,10 @@ use Illuminate\Support\Facades\Http;
  * - audience = l'un de NOS identifiants clients (web, Android, iOS : config
  *   services.google.client_id + services.google.mobile_client_ids) ;
  * - expiration (marge d'horloge de 60 s) ;
- * - e-mail présent et vérifié par Google.
+ * - e-mail présent. Qu'il soit vérifié par Google (email_verified) est
+ *   renvoyé, pas exigé : le contrôleur décide (MOBILE-DECISIONS §27).
  *
- * Erreurs : GoogleIdTokenException ('not_configured', 'unavailable',
- * 'invalid', 'email_not_verified').
+ * Erreurs : GoogleIdTokenException ('not_configured', 'unavailable', 'invalid').
  */
 class GoogleIdTokenVerifier
 {
@@ -40,7 +40,7 @@ class GoogleIdTokenVerifier
     }
 
     /**
-     * @return array{sub: string, email: string, name: ?string, picture: ?string}
+     * @return array{sub: string, email: string, email_verified: bool, name: ?string, picture: ?string}
      */
     public function verify(string $idToken): array
     {
@@ -75,13 +75,11 @@ class GoogleIdTokenVerifier
         }
 
         $verified = $claims['email_verified'] ?? false;
-        if ($verified !== true && $verified !== 'true') {
-            throw new GoogleIdTokenException('email_not_verified');
-        }
 
         return [
             'sub' => (string) $claims['sub'],
             'email' => (string) $claims['email'],
+            'email_verified' => $verified === true || $verified === 'true',
             'name' => isset($claims['name']) ? (string) $claims['name'] : null,
             'picture' => isset($claims['picture']) ? (string) $claims['picture'] : null,
         ];

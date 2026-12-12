@@ -1010,14 +1010,56 @@ test('Google : jeton refusé (autre clé, audience, émetteur, expiré, illisibl
         ->and(PersonalAccessToken::count())->toBe(0);
 });
 
-test('Google : e-mail non vérifié par Google → 403 GOOGLE_EMAIL_NOT_VERIFIED', function () {
+test('Google : e-mail NON vérifié par Google, nouvel e-mail → compte non vérifié, code envoyé ; après le code, le même ID token connecte', function () {
+    Mail::fake();
     $key = gtKey('k1');
     gtFakeCerts($key);
+    $idToken = gtToken($key, ['email_verified' => false]);
 
-    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email_verified' => false])))
+    $this->postJson('/api/auth/token/google', gtBody($idToken))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'EMAIL_NOT_VERIFIED')
+        ->assertJsonPath('data.email', 'awa.google@example.test');
+    Mail::assertSent(RegistrationVerificationCode::class);
+    $user = User::where('email', 'awa.google@example.test')->firstOrFail();
+    expect($user->email_verified_at)->toBeNull()
+        ->and($user->provider_id)->toBe('1098765432101234567890');
+
+    $code = Cache::get(VerificationCodes::key('awa.google@example.test'))['code'];
+    $this->postJson('/api/register/verify', ['email' => 'awa.google@example.test', 'code' => $code])->assertCreated();
+    mtFresh();
+
+    $this->postJson('/api/auth/token/google', gtBody($idToken))->assertCreated();
+});
+
+test('Google : e-mail NON vérifié par Google, compte Waelly vérifié non relié → 403 GOOGLE_EMAIL_NOT_VERIFIED, rien de modifié', function () {
+    Mail::fake();
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+    $owner = mtOwner('G6');
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email' => $owner->email, 'email_verified' => false])))
         ->assertStatus(403)
         ->assertJsonPath('code', 'GOOGLE_EMAIL_NOT_VERIFIED');
-    expect(User::count())->toBe(0);
+
+    expect($owner->fresh()->provider_id)->toBeNull()
+        ->and(mtTokens($owner)->count())->toBe(0);
+    Mail::assertNothingSent();
+});
+
+test('Google : e-mail NON vérifié par Google, compte Waelly non vérifié → code envoyé, compte non relié', function () {
+    Mail::fake();
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+    $owner = mtOwner('G7', verified: false);
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email' => $owner->email, 'email_verified' => false])))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'EMAIL_NOT_VERIFIED');
+
+    Mail::assertSent(RegistrationVerificationCode::class);
+    expect($owner->fresh()->provider_id)->toBeNull()
+        ->and(mtTokens($owner)->count())->toBe(0);
 });
 
 test('Google : membre d\'une équipe → 403 MEMBER_SOCIAL_LOGIN_BLOCKED (comme le web), compte non modifié', function () {
@@ -1033,19 +1075,20 @@ test('Google : membre d\'une équipe → 403 MEMBER_SOCIAL_LOGIN_BLOCKED (comme 
         ->and(mtTokens($member)->count())->toBe(0);
 });
 
-test('Google : propriétaire à l\'e-mail non vérifié → mêmes règles que /auth/token (403 EMAIL_NOT_VERIFIED + code)', function () {
+test('Google : e-mail vérifié par Google, compte Waelly non vérifié → marqué vérifié, entrée directe sans code (comme le web)', function () {
     Mail::fake();
     $key = gtKey('k1');
     gtFakeCerts($key);
     $owner = mtOwner('G3', verified: false);
 
     $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email' => $owner->email])))
-        ->assertStatus(403)
-        ->assertJsonPath('code', 'EMAIL_NOT_VERIFIED')
-        ->assertJsonPath('data.email', $owner->email);
+        ->assertCreated()
+        ->assertJsonPath('data.user.id', $owner->id);
 
-    Mail::assertSent(RegistrationVerificationCode::class);
-    expect(mtTokens($owner)->count())->toBe(0);
+    Mail::assertNothingSent();
+    expect($owner->fresh()->email_verified_at)->not->toBeNull()
+        ->and($owner->fresh()->provider_id)->toBe('1098765432101234567890')
+        ->and(mtTokens($owner)->count())->toBe(1);
 });
 
 test('Google : 6e appareil → le moins récemment utilisé est déconnecté ; même appareil → jeton remplacé', function () {

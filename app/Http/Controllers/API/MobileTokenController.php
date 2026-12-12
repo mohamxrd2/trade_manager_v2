@@ -94,11 +94,6 @@ class MobileTokenController extends Controller
                     'code' => 'GOOGLE_UNAVAILABLE',
                     'message' => 'La connexion avec Google est momentanément indisponible.',
                 ], 503),
-                'email_not_verified' => response()->json([
-                    'success' => false,
-                    'code' => 'GOOGLE_EMAIL_NOT_VERIFIED',
-                    'message' => 'L\'adresse e-mail de ce compte Google n\'est pas vérifiée.',
-                ], 403),
                 default => response()->json([
                     'success' => false,
                     'code' => 'GOOGLE_TOKEN_INVALID',
@@ -107,8 +102,26 @@ class MobileTokenController extends Controller
             };
         }
 
+        // E-mail que Google ne garantit pas : jamais d'entrée dans un compte
+        // Waelly déjà vérifié qui n'est pas relié à CE compte Google (sinon,
+        // n'importe qui déclarant cette adresse chez Google y entrerait).
+        // Compte nouveau ou non vérifié : créé / relié sans vérification, et
+        // issueFor envoie le code (MOBILE-DECISIONS §27).
+        if (! $identity['email_verified']) {
+            $existing = User::where('email', $identity['email'])->first();
+            if ($existing && ! $existing->isMember() && $existing->email_verified_at
+                && ! ($existing->provider === 'google' && $existing->provider_id === $identity['sub'])) {
+                return response()->json([
+                    'success' => false,
+                    'code' => 'GOOGLE_EMAIL_NOT_VERIFIED',
+                    'message' => 'L\'adresse e-mail de ce compte Google n\'est pas vérifiée.',
+                ], 403);
+            }
+        }
+
         try {
-            $user = SocialAccounts::resolve('google', $identity['sub'], $identity['email'], $identity['name'], $identity['picture']);
+            // Google a vérifié l'e-mail : compte marqué vérifié, entrée directe (comme le web).
+            $user = SocialAccounts::resolve('google', $identity['sub'], $identity['email'], $identity['name'], $identity['picture'], $identity['email_verified']);
         } catch (\RuntimeException $e) {
             if ($e->getMessage() !== SocialAccounts::MEMBER_BLOCKED) {
                 throw $e;
