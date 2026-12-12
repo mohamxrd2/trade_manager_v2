@@ -58,6 +58,8 @@ Route::post('/login', [AuthController::class, 'login'])->middleware('throttle:8,
 // Limite par IP plus large que /login (réseaux mobiles : beaucoup d'utilisateurs
 // derrière une même IP) ; la limite de 5 échecs par identifiant + IP s'applique en plus.
 Route::post('/auth/token', [MobileTokenController::class, 'issue'])->middleware('throttle:30,1')->name('auth.token');
+// App mobile : connexion avec Google (ID token de google_sign_in), mêmes règles.
+Route::post('/auth/token/google', [MobileTokenController::class, 'google'])->middleware('throttle:30,1')->name('auth.token.google');
 // Mot de passe oublié — limites par e-mail et par IP dans le contrôleur.
 Route::post('/password/forgot', [PasswordResetController::class, 'forgot'])->middleware('throttle:10,1');
 Route::post('/password/verify', [PasswordResetController::class, 'verify'])->middleware('throttle:10,1');

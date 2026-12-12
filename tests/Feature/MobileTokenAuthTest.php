@@ -25,6 +25,8 @@ use Illuminate\Support\Str;
 |    utilisé est déconnecté), liste et révocation.
 | C. Renouvellement, déconnexion, durée de vie glissante, purge planifiée.
 | D. Le web (cookies) ne change pas.
+| E. POST /api/auth/token/google : ID token Google vérifié (clé de test,
+|    certificats de Google simulés), compte relié ou créé comme sur le web.
 |
 | Schéma minimal identique à TeamEquipeV2Test (SQLite ET Postgres).
 |--------------------------------------------------------------------------
@@ -888,4 +890,227 @@ test('nouvel appareil : une notification (propriétaire → Appareils connectés
     mtFresh();
     $this->postJson('/api/auth/token', mtDevice($member->username, '123456'))->assertCreated();
     expect(\App\Models\Notification::where('user_id', $owner->id)->where('title', 'Nouvel appareil connecté')->where('message', 'like', '%Membre%')->first()->action_url)->toBe("/team/{$member->id}/edit");
+});
+
+/*
+|--------------------------------------------------------------------------
+| E. POST /api/auth/token/google
+|--------------------------------------------------------------------------
+| Une vraie paire de clés RSA générée pour le test : l'ID token est signé
+| avec la clé privée, et la clé publique est servie comme certificat de
+| Google (Http::fake). Rien n'est envoyé à Google.
+*/
+
+const GT_WEB_CLIENT = 'web-client.apps.googleusercontent.com';
+const GT_IOS_CLIENT = 'ios-client.apps.googleusercontent.com';
+
+/** @return array{private: string, jwk: array<string, string>} */
+function gtKey(string $kid): array
+{
+    $res = openssl_pkey_new(['private_key_bits' => 2048, 'private_key_type' => OPENSSL_KEYTYPE_RSA]);
+    openssl_pkey_export($res, $private);
+    $rsa = openssl_pkey_get_details($res)['rsa'];
+    $b64 = fn (string $bin) => rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+
+    return ['private' => $private, 'jwk' => ['kty' => 'RSA', 'alg' => 'RS256', 'use' => 'sig', 'kid' => $kid, 'n' => $b64($rsa['n']), 'e' => $b64($rsa['e'])]];
+}
+
+function gtFakeCerts(array ...$keys): void
+{
+    \Illuminate\Support\Facades\Http::fake([
+        \App\Services\GoogleIdTokenVerifier::CERTS_URL => \Illuminate\Support\Facades\Http::response(
+            ['keys' => array_map(fn ($k) => $k['jwk'], $keys)], 200, ['Cache-Control' => 'public, max-age=20000'],
+        ),
+    ]);
+}
+
+function gtToken(array $key, array $claims = []): string
+{
+    return \Firebase\JWT\JWT::encode(array_merge([
+        'iss' => 'https://accounts.google.com',
+        'aud' => GT_WEB_CLIENT,
+        'sub' => '1098765432101234567890',
+        'email' => 'awa.google@example.test',
+        'email_verified' => true,
+        'name' => 'Awa Koné',
+        'picture' => 'https://lh3.googleusercontent.com/a/photo',
+        'iat' => time(),
+        'exp' => time() + 3600,
+    ], $claims), $key['private'], 'RS256', $key['jwk']['kid']);
+}
+
+function gtBody(string $idToken, array $overrides = []): array
+{
+    return array_merge([
+        'id_token' => $idToken,
+        'device_id' => (string) Str::uuid(),
+        'device_name' => 'Pixel de Awa',
+        'platform' => 'android',
+        'app_version' => '1.0.0',
+    ], $overrides);
+}
+
+beforeEach(function () {
+    config(['services.google.client_id' => GT_WEB_CLIENT, 'services.google.mobile_client_ids' => [GT_IOS_CLIENT]]);
+});
+
+test('Google : nouvel e-mail → compte propriétaire créé comme sur le web (vérifié, relié), jeton utilisable', function () {
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+
+    $response = $this->postJson('/api/auth/token/google', gtBody(gtToken($key)))->assertCreated()
+        ->assertJsonPath('data.token_type', 'Bearer')
+        ->assertJsonPath('data.device.device_name', 'Pixel de Awa');
+
+    $user = User::where('email', 'awa.google@example.test')->firstOrFail();
+    expect($user->first_name)->toBe('Awa')
+        ->and($user->last_name)->toBe('Koné')
+        ->and($user->provider)->toBe('google')
+        ->and($user->provider_id)->toBe('1098765432101234567890')
+        ->and($user->email_verified_at)->not->toBeNull()
+        ->and($user->isOwner())->toBeTrue();
+
+    mtFresh();
+    $this->withToken($response->json('data.token'))->getJson('/api/user')->assertOk();
+});
+
+test('Google : e-mail d\'un compte existant → ce compte est relié, aucun doublon ; audience iOS acceptée', function () {
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+    $owner = mtOwner('G1');
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email' => $owner->email, 'aud' => GT_IOS_CLIENT]), ['platform' => 'ios']))
+        ->assertCreated()
+        ->assertJsonPath('data.user.id', $owner->id);
+
+    expect(User::where('email', $owner->email)->count())->toBe(1)
+        ->and($owner->fresh()->provider)->toBe('google')
+        ->and($owner->fresh()->provider_id)->toBe('1098765432101234567890')
+        ->and(mtTokens($owner)->count())->toBe(1);
+});
+
+test('Google : jeton refusé (autre clé, audience, émetteur, expiré, illisible) → 401, aucun compte créé', function () {
+    $key = gtKey('k1');
+    $other = gtKey('k1'); // même kid, autre clé : signature invalide
+    gtFakeCerts($key);
+
+    foreach ([
+        gtToken($other),
+        gtToken($key, ['aud' => 'autre-app.apps.googleusercontent.com']),
+        gtToken($key, ['iss' => 'https://evil.example.test']),
+        gtToken($key, ['iat' => time() - 7200, 'exp' => time() - 3600]),
+        'pas.un.jeton',
+    ] as $idToken) {
+        $this->postJson('/api/auth/token/google', gtBody($idToken))
+            ->assertStatus(401)
+            ->assertJsonPath('code', 'GOOGLE_TOKEN_INVALID');
+    }
+
+    expect(User::count())->toBe(0)
+        ->and(PersonalAccessToken::count())->toBe(0);
+});
+
+test('Google : e-mail non vérifié par Google → 403 GOOGLE_EMAIL_NOT_VERIFIED', function () {
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email_verified' => false])))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'GOOGLE_EMAIL_NOT_VERIFIED');
+    expect(User::count())->toBe(0);
+});
+
+test('Google : membre d\'une équipe → 403 MEMBER_SOCIAL_LOGIN_BLOCKED (comme le web), compte non modifié', function () {
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+    $member = mtMember(mtOwner('G2'), ['email' => 'membre.google@example.test']);
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email' => 'membre.google@example.test'])))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'MEMBER_SOCIAL_LOGIN_BLOCKED');
+
+    expect($member->fresh()->provider_id)->toBeNull()
+        ->and(mtTokens($member)->count())->toBe(0);
+});
+
+test('Google : propriétaire à l\'e-mail non vérifié → mêmes règles que /auth/token (403 EMAIL_NOT_VERIFIED + code)', function () {
+    Mail::fake();
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+    $owner = mtOwner('G3', verified: false);
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key, ['email' => $owner->email])))
+        ->assertStatus(403)
+        ->assertJsonPath('code', 'EMAIL_NOT_VERIFIED')
+        ->assertJsonPath('data.email', $owner->email);
+
+    Mail::assertSent(RegistrationVerificationCode::class);
+    expect(mtTokens($owner)->count())->toBe(0);
+});
+
+test('Google : 6e appareil → le moins récemment utilisé est déconnecté ; même appareil → jeton remplacé', function () {
+    $key = gtKey('k1');
+    gtFakeCerts($key);
+    $owner = mtOwner('G4');
+    $idToken = gtToken($key, ['email' => $owner->email]);
+
+    foreach (range(1, 5) as $n) {
+        $this->travelTo(now()->subDays(10 - $n));
+        $this->postJson('/api/auth/token', mtDevice($owner->email, 'Password123!', ['device_name' => "Téléphone {$n}"]))->assertCreated();
+        $this->travelBack();
+    }
+
+    $deviceId = (string) Str::uuid();
+    $response = $this->postJson('/api/auth/token/google', gtBody($idToken, ['device_id' => $deviceId, 'device_name' => 'Téléphone 6']))->assertCreated();
+    expect(collect($response->json('data.revoked_devices'))->pluck('device_name')->all())->toBe(['Téléphone 1'])
+        ->and(mtTokens($owner)->count())->toBe(5);
+
+    $this->postJson('/api/auth/token/google', gtBody($idToken, ['device_id' => $deviceId, 'device_name' => 'Téléphone 6']))
+        ->assertCreated()
+        ->assertJsonPath('data.revoked_devices', []);
+    expect(mtTokens($owner)->count())->toBe(5);
+});
+
+test('Google : certificats mis en cache, relus une fois si la clé est inconnue (rotation)', function () {
+    $old = gtKey('ancienne');
+    $new = gtKey('nouvelle');
+    \Illuminate\Support\Facades\Http::fakeSequence(\App\Services\GoogleIdTokenVerifier::CERTS_URL)
+        ->push(['keys' => [$old['jwk']]], 200, ['Cache-Control' => 'max-age=20000'])
+        ->push(['keys' => [$old['jwk'], $new['jwk']]], 200, ['Cache-Control' => 'max-age=20000']);
+
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($old)))->assertCreated();
+    mtFresh();
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($old)))->assertCreated();
+    \Illuminate\Support\Facades\Http::assertSentCount(1);
+
+    mtFresh();
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($new)))->assertCreated();
+    \Illuminate\Support\Facades\Http::assertSentCount(2);
+});
+
+test('Google : non configuré ou certificats injoignables → 503 GOOGLE_UNAVAILABLE', function () {
+    $key = gtKey('k1');
+    config(['services.google.client_id' => null, 'services.google.mobile_client_ids' => []]);
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key)))
+        ->assertStatus(503)->assertJsonPath('code', 'GOOGLE_UNAVAILABLE');
+
+    config(['services.google.client_id' => GT_WEB_CLIENT]);
+    \Illuminate\Support\Facades\Http::fake([\App\Services\GoogleIdTokenVerifier::CERTS_URL => \Illuminate\Support\Facades\Http::response('', 500)]);
+    $this->postJson('/api/auth/token/google', gtBody(gtToken($key)))
+        ->assertStatus(503)->assertJsonPath('code', 'GOOGLE_UNAVAILABLE');
+});
+
+test('Google : connexion web (échange du code) — même rattachement via SocialAccounts, membre toujours refusé', function () {
+    $owner = mtOwner('G5');
+    $member = mtMember($owner, ['email' => 'membre.web@example.test']);
+
+    $linked = \App\Services\SocialAccounts::resolve('google', 'sub-web', $owner->email, 'X Y', null);
+    expect($linked->id)->toBe($owner->id)->and($owner->fresh()->provider_id)->toBe('sub-web');
+
+    // Déjà relié : jamais réécrit.
+    \App\Services\SocialAccounts::resolve('google', 'autre-sub', $owner->email, 'X Y', null);
+    expect($owner->fresh()->provider_id)->toBe('sub-web');
+
+    expect(fn () => \App\Services\SocialAccounts::resolve('google', 's', $member->email, 'M', null))
+        ->toThrow(\RuntimeException::class, \App\Services\SocialAccounts::MEMBER_BLOCKED);
 });

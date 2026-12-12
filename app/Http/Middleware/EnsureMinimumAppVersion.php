@@ -19,7 +19,7 @@ use Symfony\Component\HttpFoundation\Response;
 class EnsureMinimumAppVersion
 {
     /** Routes toujours permises à une app trop ancienne. */
-    public const ALLOWED_ROUTES = ['sync.operations', 'auth.token', 'auth.token.refresh', 'auth.token.logout'];
+    public const ALLOWED_ROUTES = ['sync.operations', 'auth.token', 'auth.token.google', 'auth.token.refresh', 'auth.token.logout'];
 
     public function handle(Request $request, Closure $next): Response
     {
