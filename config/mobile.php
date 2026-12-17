@@ -25,4 +25,13 @@ return [
     // pas de contrôle. En dessous : 426, sauf envoi des opérations en attente
     // et connexion (voir EnsureMinimumAppVersion).
     'min_app_version' => (string) env('MOBILE_MIN_APP_VERSION', ''),
+
+    // Lien de la fiche de l'app dans le store, renvoyé avec le 426 selon
+    // l'en-tête X-Platform : l'écran « Mise à jour obligatoire » de l'app
+    // l'ouvre. Réglable sans nouvelle version de l'app (fiches créées à la
+    // publication, étape J). Vide : l'app n'affiche pas le bouton.
+    'store_urls' => [
+        'android' => (string) env('MOBILE_STORE_URL_ANDROID', ''),
+        'ios' => (string) env('MOBILE_STORE_URL_IOS', ''),
+    ],
 ];
