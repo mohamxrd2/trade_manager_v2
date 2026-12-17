@@ -11,6 +11,8 @@ use Illuminate\Support\Str;
  * connexion sociale du web (SocialAuthController) et celle de l'app mobile
  * (POST /api/auth/token/google), pour que les deux se comportent pareil :
  *
+ * - compte déjà relié à CET identifiant du fournisseur → ce compte (même si son
+ *   e-mail a changé depuis) ;
  * - e-mail déjà connu → ce compte, relié au fournisseur s'il ne l'était pas ;
  * - membre d'une équipe → refusé (un membre se connecte uniquement par
  *   identifiant + code), exception 'member_social_login_blocked' ;
@@ -26,7 +28,7 @@ final class SocialAccounts
 
     public static function resolve(string $provider, string $providerId, string $email, ?string $name, ?string $avatar, ?bool $emailVerified = null): User
     {
-        $user = User::where('email', $email)->first();
+        $user = self::linkedTo($provider, $providerId) ?? User::where('email', $email)->first();
 
         if ($user && $user->isMember()) {
             throw new \RuntimeException(self::MEMBER_BLOCKED);
@@ -49,6 +51,12 @@ final class SocialAccounts
         }
 
         return self::create($provider, $providerId, $email, $name, $avatar, $emailVerified !== false);
+    }
+
+    /** Compte déjà relié à cet identifiant du fournisseur, s'il existe. */
+    public static function linkedTo(string $provider, string $providerId): ?User
+    {
+        return User::where('provider', $provider)->where('provider_id', $providerId)->first();
     }
 
     private static function create(string $provider, string $providerId, string $email, ?string $name, ?string $avatar, bool $verified): User

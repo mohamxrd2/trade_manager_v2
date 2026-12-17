@@ -3,12 +3,15 @@
 namespace App\Http\Controllers\API;
 
 use App\Http\Controllers\Controller;
+use App\Http\Requests\API\FacebookTokenRequest;
 use App\Http\Requests\API\GoogleTokenRequest;
 use App\Http\Requests\API\IssueTokenRequest;
 use App\Models\ActivityLog;
 use App\Models\PersonalAccessToken;
 use App\Models\User;
 use App\Services\AuthUserPayload;
+use App\Services\FacebookTokenException;
+use App\Services\FacebookTokenVerifier;
 use App\Services\GoogleIdTokenException;
 use App\Services\GoogleIdTokenVerifier;
 use App\Services\NotificationService;
@@ -139,7 +142,69 @@ class MobileTokenController extends Controller
     }
 
     /**
-     * Identité vérifiée (mot de passe ou Google) → jeton pour cet appareil :
+     * POST /api/auth/token/facebook — jeton Facebook de l'app (flutter_facebook_auth) :
+     * `access_token` (Android) vérifié auprès de Facebook, ou `authentication_token`
+     * (« Limited Login » d'iOS, JWT) vérifié avec les clés publiques de Facebook — même
+     * app Meta que le web. Compte relié par identifiant Facebook, sinon par e-mail
+     * (SocialAccounts, comme le web), puis mêmes règles que /auth/token (issueFor).
+     *
+     * L'e-mail donné par Facebook est considéré comme vérifié, comme sur le web :
+     * Facebook ne le transmet que confirmé par l'utilisateur (MOBILE-DECISIONS §28).
+     */
+    public function facebook(FacebookTokenRequest $request, FacebookTokenVerifier $verifier): JsonResponse
+    {
+        try {
+            $identity = $request->filled('authentication_token')
+                ? $verifier->verifyLimitedToken((string) $request->input('authentication_token'))
+                : $verifier->verifyAccessToken((string) $request->input('access_token'));
+        } catch (FacebookTokenException $e) {
+            return in_array($e->getMessage(), ['not_configured', 'unavailable'], true)
+                ? response()->json([
+                    'success' => false,
+                    'code' => 'FACEBOOK_UNAVAILABLE',
+                    'message' => 'La connexion avec Facebook est momentanément indisponible.',
+                ], 503)
+                : response()->json([
+                    'success' => false,
+                    'code' => 'FACEBOOK_TOKEN_INVALID',
+                    'message' => 'La connexion avec Facebook a échoué. Réessayez.',
+                ], 401);
+        }
+
+        // Sans e-mail partagé : seulement un compte déjà relié à ce Facebook (le web
+        // refuse aussi : « email_not_shared »).
+        if ($identity['email'] === null && ! SocialAccounts::linkedTo('facebook', $identity['id'])) {
+            return response()->json([
+                'success' => false,
+                'code' => 'FACEBOOK_EMAIL_REQUIRED',
+                'message' => 'Ton compte Facebook doit partager une adresse e-mail pour te connecter.',
+            ], 422);
+        }
+
+        try {
+            $user = $identity['email'] === null
+                ? SocialAccounts::linkedTo('facebook', $identity['id'])
+                : SocialAccounts::resolve('facebook', $identity['id'], $identity['email'], $identity['name'], $identity['picture'], true);
+            if ($user->isMember()) {
+                throw new \RuntimeException(SocialAccounts::MEMBER_BLOCKED);
+            }
+        } catch (\RuntimeException $e) {
+            if ($e->getMessage() !== SocialAccounts::MEMBER_BLOCKED) {
+                throw $e;
+            }
+
+            return response()->json([
+                'success' => false,
+                'code' => 'MEMBER_SOCIAL_LOGIN_BLOCKED',
+                'message' => 'Les comptes membres d\'une équipe ne peuvent pas se connecter via Google ou Facebook. Utilisez votre identifiant et votre code.',
+            ], 403);
+        }
+
+        return $this->issueFor($user, $request);
+    }
+
+    /**
+     * Identité vérifiée (mot de passe, Google ou Facebook) → jeton pour cet appareil :
      * membre suspendu refusé, propriétaire à l'e-mail non vérifié → code
      * envoyé, appareils limités, notification « nouvel appareil ».
      */

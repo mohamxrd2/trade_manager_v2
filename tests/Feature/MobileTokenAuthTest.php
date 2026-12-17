@@ -27,6 +27,8 @@ use Illuminate\Support\Str;
 | D. Le web (cookies) ne change pas.
 | E. POST /api/auth/token/google : ID token Google vérifié (clé de test,
 |    certificats de Google simulés), compte relié ou créé comme sur le web.
+| F. POST /api/auth/token/facebook : jeton classique (Graph API simulée) ou
+|    « Limited Login » iOS (JWT, clés simulées), compte relié comme sur le web.
 |
 | Schéma minimal identique à TeamEquipeV2Test (SQLite ET Postgres).
 |--------------------------------------------------------------------------
@@ -1156,4 +1158,206 @@ test('Google : connexion web (échange du code) — même rattachement via Socia
 
     expect(fn () => \App\Services\SocialAccounts::resolve('google', 's', $member->email, 'M', null))
         ->toThrow(\RuntimeException::class, \App\Services\SocialAccounts::MEMBER_BLOCKED);
+});
+
+/*
+|--------------------------------------------------------------------------
+| F. POST /api/auth/token/facebook
+|--------------------------------------------------------------------------
+| Graph API de Facebook simulée (debug_token, /me) ; jeton « Limited Login »
+| signé avec une clé de test dont la clé publique est servie comme JWKS.
+*/
+
+const FB_APP = '1234567890';
+
+beforeEach(function () {
+    config(['services.facebook.client_id' => FB_APP, 'services.facebook.client_secret' => 'secret-de-test']);
+});
+
+/** Nouvelles réponses simulées (un 2e Http::fake s'ajouterait APRÈS les premières). */
+function fbResetHttp(): void
+{
+    \Illuminate\Support\Facades\Http::swap(new \Illuminate\Http\Client\Factory(app('events')));
+}
+
+/** Graph API simulée : jeton valide pour [app], utilisateur [me]. */
+function fbFakeGraph(array $me, string $app = FB_APP, bool $valid = true): void
+{
+    fbResetHttp();
+    \Illuminate\Support\Facades\Http::fake([
+        'graph.facebook.com/*/debug_token*' => \Illuminate\Support\Facades\Http::response(['data' => [
+            'app_id' => $app, 'is_valid' => $valid, 'user_id' => $me['id'] ?? null, 'type' => 'USER',
+        ]]),
+        'graph.facebook.com/*/me*' => \Illuminate\Support\Facades\Http::response($me),
+    ]);
+}
+
+function fbBody(array $token, array $overrides = []): array
+{
+    return array_merge($token, [
+        'device_id' => (string) Str::uuid(),
+        'device_name' => 'Pixel de Awa',
+        'platform' => 'android',
+        'app_version' => '1.0.0',
+    ], $overrides);
+}
+
+function fbLimitedToken(array $key, array $claims = []): string
+{
+    return \Firebase\JWT\JWT::encode(array_merge([
+        'iss' => 'https://www.facebook.com',
+        'aud' => FB_APP,
+        'sub' => '10229876543210',
+        'email' => 'awa.fb@example.test',
+        'name' => 'Awa Koné',
+        'picture' => 'https://platform-lookaside.fbsbx.com/photo',
+        'iat' => time(),
+        'exp' => time() + 3600,
+        'nonce' => 'n',
+    ], $claims), $key['private'], 'RS256', $key['jwk']['kid']);
+}
+
+function fbFakeJwks(array $key): void
+{
+    \Illuminate\Support\Facades\Http::fake([
+        \App\Services\FacebookTokenVerifier::LIMITED_JWKS_URL => \Illuminate\Support\Facades\Http::response(['keys' => [$key['jwk']]]),
+    ]);
+}
+
+test('Facebook (Android) : jeton vérifié auprès de Facebook (notre App ID), compte créé comme sur le web', function () {
+    fbFakeGraph(['id' => '10229876543210', 'name' => 'Awa Koné', 'email' => 'awa.fb@example.test', 'picture' => ['data' => ['url' => 'https://x.test/p.jpg']]]);
+
+    $response = $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 'EAAB-jeton']))->assertCreated();
+
+    $user = User::where('email', 'awa.fb@example.test')->firstOrFail();
+    expect($user->provider)->toBe('facebook')
+        ->and($user->provider_id)->toBe('10229876543210')
+        ->and($user->email_verified_at)->not->toBeNull()
+        ->and($user->first_name)->toBe('Awa');
+
+    // L'App Secret ne sert qu'au serveur : jeton d'app pour debug_token, preuve pour /me.
+    \Illuminate\Support\Facades\Http::assertSent(fn ($r) => str_contains($r->url(), '/debug_token')
+        && $r['access_token'] === FB_APP.'|secret-de-test' && $r['input_token'] === 'EAAB-jeton');
+    \Illuminate\Support\Facades\Http::assertSent(fn ($r) => str_contains($r->url(), '/me')
+        && $r['appsecret_proof'] === hash_hmac('sha256', 'EAAB-jeton', 'secret-de-test'));
+
+    mtFresh();
+    $this->withToken($response->json('data.token'))->getJson('/api/user')->assertOk();
+});
+
+test('Facebook (Android) : jeton d\'une autre app, invalide ou refusé par Facebook → 401, aucun compte', function () {
+    fbFakeGraph(['id' => '1', 'email' => 'x@example.test'], app: '999');
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 'autre-app']))
+        ->assertStatus(401)->assertJsonPath('code', 'FACEBOOK_TOKEN_INVALID');
+
+    fbFakeGraph(['id' => '1', 'email' => 'x@example.test'], valid: false);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 'expire']))
+        ->assertStatus(401)->assertJsonPath('code', 'FACEBOOK_TOKEN_INVALID');
+
+    fbResetHttp();
+    \Illuminate\Support\Facades\Http::fake(['graph.facebook.com/*' => \Illuminate\Support\Facades\Http::response(['error' => ['message' => 'Invalid OAuth access token']], 400)]);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 'faux']))
+        ->assertStatus(401)->assertJsonPath('code', 'FACEBOOK_TOKEN_INVALID');
+
+    expect(User::count())->toBe(0);
+});
+
+test('Facebook (iOS, Limited Login) : JWT vérifié (signature, audience, émetteur) → compte existant relié par e-mail', function () {
+    $key = gtKey('fb1');
+    fbFakeJwks($key);
+    $owner = mtOwner('F1');
+
+    $this->postJson('/api/auth/token/facebook', fbBody(['authentication_token' => fbLimitedToken($key, ['email' => $owner->email])], ['platform' => 'ios']))
+        ->assertCreated()
+        ->assertJsonPath('data.user.id', $owner->id);
+
+    expect($owner->fresh()->provider)->toBe('facebook')
+        ->and($owner->fresh()->provider_id)->toBe('10229876543210')
+        ->and(User::count())->toBe(1);
+});
+
+test('Facebook (iOS, Limited Login) : autre clé, autre app, autre émetteur, expiré → 401', function () {
+    $key = gtKey('fb1');
+    $other = gtKey('fb1');
+    fbFakeJwks($key);
+
+    foreach ([
+        fbLimitedToken($other),
+        fbLimitedToken($key, ['aud' => '999']),
+        fbLimitedToken($key, ['iss' => 'https://evil.example.test']),
+        fbLimitedToken($key, ['iat' => time() - 7200, 'exp' => time() - 3600]),
+    ] as $jwt) {
+        $this->postJson('/api/auth/token/facebook', fbBody(['authentication_token' => $jwt], ['platform' => 'ios']))
+            ->assertStatus(401)->assertJsonPath('code', 'FACEBOOK_TOKEN_INVALID');
+    }
+    expect(User::count())->toBe(0);
+});
+
+test('Facebook : compte déjà relié retrouvé par identifiant Facebook, même sans e-mail ou avec un autre e-mail', function () {
+    $owner = mtOwner('F2');
+    $owner->update(['provider' => 'facebook', 'provider_id' => '10229876543210']);
+
+    fbFakeGraph(['id' => '10229876543210', 'name' => 'Awa']);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 'sans-email']))
+        ->assertCreated()->assertJsonPath('data.user.id', $owner->id);
+
+    mtFresh();
+    fbFakeGraph(['id' => '10229876543210', 'name' => 'Awa', 'email' => 'nouvelle.adresse@example.test']);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 'autre-email']))
+        ->assertCreated()->assertJsonPath('data.user.id', $owner->id);
+    expect(User::count())->toBe(1);
+});
+
+test('Facebook : pas d\'e-mail partagé et aucun compte relié → 422 FACEBOOK_EMAIL_REQUIRED', function () {
+    fbFakeGraph(['id' => '555', 'name' => 'Sans Email']);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't']))
+        ->assertStatus(422)->assertJsonPath('code', 'FACEBOOK_EMAIL_REQUIRED');
+    expect(User::count())->toBe(0);
+});
+
+test('Facebook : membre d\'une équipe (par e-mail ou déjà relié) → 403 MEMBER_SOCIAL_LOGIN_BLOCKED', function () {
+    $owner = mtOwner('F3');
+    $member = mtMember($owner, ['email' => 'membre.fb@example.test']);
+    fbFakeGraph(['id' => '777', 'email' => 'membre.fb@example.test']);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't']))
+        ->assertStatus(403)->assertJsonPath('code', 'MEMBER_SOCIAL_LOGIN_BLOCKED');
+
+    $member->forceFill(['provider' => 'facebook', 'provider_id' => '888'])->save();
+    fbFakeGraph(['id' => '888']);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't']))
+        ->assertStatus(403)->assertJsonPath('code', 'MEMBER_SOCIAL_LOGIN_BLOCKED');
+    expect(mtTokens($member)->count())->toBe(0);
+});
+
+test('Facebook : mêmes règles que /auth/token — 6e appareil, e-mail Waelly non vérifié marqué vérifié', function () {
+    Mail::fake();
+    $owner = mtOwner('F4', verified: false);
+    fbFakeGraph(['id' => '4444', 'email' => $owner->email]);
+
+    foreach (range(1, 5) as $n) {
+        $this->travelTo(now()->subDays(10 - $n));
+        $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't'], ['device_name' => "Téléphone {$n}"]))->assertCreated();
+        $this->travelBack();
+        mtFresh();
+    }
+    expect($owner->fresh()->email_verified_at)->not->toBeNull();
+    Mail::assertNothingSent();
+
+    $response = $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't'], ['device_name' => 'Téléphone 6']))->assertCreated();
+    expect(collect($response->json('data.revoked_devices'))->pluck('device_name')->all())->toBe(['Téléphone 1'])
+        ->and(mtTokens($owner)->count())->toBe(5);
+});
+
+test('Facebook : non configuré ou Facebook injoignable → 503 ; aucun jeton → 422', function () {
+    config(['services.facebook.client_secret' => null]);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't']))
+        ->assertStatus(503)->assertJsonPath('code', 'FACEBOOK_UNAVAILABLE');
+
+    config(['services.facebook.client_secret' => 'secret-de-test']);
+    fbResetHttp();
+    \Illuminate\Support\Facades\Http::fake(['graph.facebook.com/*' => \Illuminate\Support\Facades\Http::response('', 500)]);
+    $this->postJson('/api/auth/token/facebook', fbBody(['access_token' => 't']))
+        ->assertStatus(503)->assertJsonPath('code', 'FACEBOOK_UNAVAILABLE');
+
+    $this->postJson('/api/auth/token/facebook', fbBody([]))->assertStatus(422);
 });
