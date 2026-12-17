@@ -36,9 +36,22 @@ class EnsureMinimumAppVersion
                 'code' => 'APP_UPDATE_REQUIRED',
                 'message' => __('mobile_token.update_required'),
                 'min_version' => $minimum,
+                // Fiche du store de la plateforme (X-Platform), null si inconnue.
+                'store_url' => self::storeUrl((string) $request->header('X-Platform', '')),
             ], 426);
         }
 
         return $next($request);
+    }
+
+    private static function storeUrl(string $platform): ?string
+    {
+        $platform = strtolower($platform);
+        if (!in_array($platform, config('mobile.platforms', []), true)) {
+            return null;
+        }
+        $url = (string) config("mobile.store_urls.{$platform}", '');
+
+        return str_starts_with($url, 'https://') ? $url : null;
     }
 }

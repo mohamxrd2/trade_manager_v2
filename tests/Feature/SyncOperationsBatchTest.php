@@ -278,6 +278,24 @@ test('app trop ancienne : 426 partout, sauf l’envoi des opérations en attente
         ->assertOk()->assertJsonPath('data.results.0.status', 'created');
 });
 
+test('app trop ancienne : le 426 donne la fiche du store de la plateforme', function () {
+    config([
+        'mobile.min_app_version' => '1.4.0',
+        'mobile.store_urls' => ['android' => 'https://play.google.com/store/apps/details?id=com.waelly.app', 'ios' => ''],
+    ]);
+    $owner = syncOwner();
+
+    $this->actingAs($owner)->withHeaders(['X-App-Version' => '1.2.9', 'X-Platform' => 'android'])->getJson('/api/operations')
+        ->assertStatus(426)->assertJsonPath('store_url', 'https://play.google.com/store/apps/details?id=com.waelly.app');
+    // Fiche pas encore créée, plateforme inconnue ou absente : null.
+    $this->actingAs($owner)->withHeaders(['X-App-Version' => '1.2.9', 'X-Platform' => 'ios'])->getJson('/api/operations')
+        ->assertStatus(426)->assertJsonPath('store_url', null);
+    $this->actingAs($owner)->withHeaders(['X-App-Version' => '1.2.9', 'X-Platform' => 'web'])->getJson('/api/operations')
+        ->assertStatus(426)->assertJsonPath('store_url', null);
+    $this->actingAs($owner)->withHeaders(['X-App-Version' => '1.2.9'])->getJson('/api/operations')
+        ->assertStatus(426)->assertJsonPath('store_url', null);
+});
+
 test('version à jour, version absente (web) ou contrôle désactivé : rien n’est bloqué', function () {
     $owner = syncOwner();
 
